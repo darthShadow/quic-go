@@ -2098,6 +2098,7 @@ func (c *Conn) queuePacket(p receivedPacket, source *pathReceiver) {
 	// Discard packets once the amount of queued packets is larger than
 	// the channel size, protocol.MaxConnUnprocessedPackets
 	if !c.receivedPackets.Push(p, source) {
+		recordReceiveQueueDrop()
 		if c.qlogger != nil {
 			var datagramPayloadChecksum qlog.DatagramPayloadChecksum
 			if wire.IsLongHeaderPacket(p.data[0]) {
@@ -3160,7 +3161,7 @@ func (c *Conn) newFlowController(id protocol.StreamID) *streamFlowController {
 			initialSendWindow = p.InitialMaxStreamDataBidiLocal
 		}
 	}
-	return newStreamFlowController(
+	fc := newStreamFlowController(
 		id,
 		c.connFlowController,
 		protocol.ByteCount(c.config.InitialStreamReceiveWindow),
@@ -3169,6 +3170,8 @@ func (c *Conn) newFlowController(id protocol.StreamID) *streamFlowController {
 		c.rttStats,
 		c.logger,
 	)
+	fc.scaledStreamGapLimit = c.config.ScaledStreamGapLimit
+	return fc
 }
 
 // scheduleSending signals that we have data for sending
