@@ -267,10 +267,10 @@ func TestResponseWriterDataRetry(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	qstr := NewMockDatagramStream(mockCtrl)
 	qstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
-	// the write deadline expires while writing the buffered response body
-	qstr.EXPECT().Write([]byte("foo")).DoAndReturn(func(b []byte) (int, error) {
-		buf.Write(b[:1])
-		return 1, os.ErrDeadlineExceeded
+	// the write deadline expires while writing the buffered response body: after its DATA frame header and 1 byte of payload
+	qstr.EXPECT().Write(getDataFrame([]byte("foo"))).DoAndReturn(func(b []byte) (int, error) {
+		n, _ := buf.Write(b[:len(getDataFrame(nil))+1])
+		return n, os.ErrDeadlineExceeded
 	})
 	qstr.EXPECT().Write(gomock.Any()).DoAndReturn(buf.Write).AnyTimes()
 	rw := newResponseWriter(newStream(qstr, nil, nil, nil), nil, http.MethodGet, nil)

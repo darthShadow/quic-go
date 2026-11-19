@@ -16,6 +16,10 @@ import (
 	"github.com/quic-go/qpack"
 )
 
+// firstWriteSize is the size of a full QUIC packet buffer (protocol.MaxPacketBufferSize, which this package can't import):
+// the most that the Write that starts a DATA frame carries, so that it fills one packet.
+const firstWriteSize = 1452
+
 type datagramStream interface {
 	io.ReadWriteCloser
 	CancelRead(quic.StreamErrorCode)
@@ -44,6 +48,8 @@ type Stream struct {
 	// the DATA frame being written: the unwritten part of its header, and the payload bytes still to write
 	frameHeader           []byte
 	bytesUnwrittenInFrame uint64
+	// holds a DATA frame header and the first bytes of its payload for one Write; allocated by the first such Write and reused
+	firstWrite []byte
 
 	qlogger qlogwriter.Recorder
 
@@ -318,7 +324,16 @@ func (s *Stream) Write(b []byte) (int, error) {
 // continueDataFrame writes the unwritten part of the DATA frame header,
 // followed by as much of b as fits into the frame's payload.
 func (s *Stream) continueDataFrame(b []byte) (int, error) {
-	if len(s.frameHeader) > 0 {
+	payload := b[:min(uint64(len(b)), s.bytesUnwrittenInFrame)]
+	var written int
+	switch {
+	case len(s.frameHeader) > 0 && len(payload) > 0:
+		var err error
+		if written, err = s.writeHeaderAndStart(payload); err != nil || written == len(payload) {
+			return written, err
+		}
+		payload = payload[written:]
+	case len(s.frameHeader) > 0:
 		n, err := s.writeUnframed(s.frameHeader)
 		if err != nil {
 			s.frameHeader = s.frameHeader[n:]
@@ -326,9 +341,29 @@ func (s *Stream) continueDataFrame(b []byte) (int, error) {
 		}
 		s.frameHeader = s.frameHeader[:0]
 	}
-	n, err := s.writeUnframed(b[:min(uint64(len(b)), s.bytesUnwrittenInFrame)])
+	n, err := s.writeUnframed(payload)
 	s.bytesUnwrittenInFrame -= uint64(n)
-	return n, err
+	return written + n, err
+}
+
+// writeHeaderAndStart writes the unwritten part of the DATA frame header together with the first bytes of payload.
+// A header written alone leaves in a packet of its own and ends the batch of packets that share a send call.
+// It returns how many bytes of payload were written.
+func (s *Stream) writeHeaderAndStart(payload []byte) (int, error) {
+	if s.firstWrite == nil {
+		s.firstWrite = make([]byte, 0, firstWriteSize)
+	}
+	headerLen := len(s.frameHeader)
+	start := payload[:min(len(payload), firstWriteSize-headerLen)]
+	n, err := s.writeUnframed(append(append(s.firstWrite[:0], s.frameHeader...), start...))
+	if err != nil && n < headerLen {
+		s.frameHeader = s.frameHeader[n:]
+		return 0, err
+	}
+	s.frameHeader = s.frameHeader[:0]
+	written := max(n-headerLen, 0)
+	s.bytesUnwrittenInFrame -= uint64(written)
+	return written, err
 }
 
 // TryWriteAll writes b in a DATA frame if the entire frame can be queued immediately.

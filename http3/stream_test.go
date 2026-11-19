@@ -218,6 +218,81 @@ func TestStreamWrite(t *testing.T) {
 	)
 }
 
+// The DATA frame header must not leave in a Write of its own: it would ride in a packet of its own.
+func TestStreamWriteHeaderWithPayload(t *testing.T) {
+	data := make([]byte, 32<<10)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	mockCtrl := gomock.NewController(t)
+	qstr := NewMockDatagramStream(mockCtrl)
+	qstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
+	var writes [][]byte
+	qstr.EXPECT().Write(gomock.Any()).DoAndReturn(func(b []byte) (int, error) {
+		writes = append(writes, bytes.Clone(b))
+		return len(b), nil
+	}).AnyTimes()
+	str := newStream(qstr, nil, nil, nil)
+
+	// a write of 32 KiB: the first Write carries the header and as much payload as fills a 1452-byte packet, the second the rest
+	n, err := str.Write(data)
+	require.NoError(t, err)
+	require.Equal(t, len(data), n)
+	require.Len(t, writes, 2)
+	require.Len(t, writes[0], 1452)
+	require.Equal(t, getDataFrame(data), bytes.Join(writes, nil))
+
+	// a short write is one Write, and the buffer of the first one is reused without leaking its bytes
+	writes = nil
+	n, err = str.Write(data[:100])
+	require.NoError(t, err)
+	require.Equal(t, 100, n)
+	require.Len(t, writes, 1)
+	require.Equal(t, getDataFrame(data[:100]), writes[0])
+}
+
+// A payload of more than one packet goes out in two Writes: the header with the first 1452 - len(header) bytes, then the rest.
+// When the second one fails partway, the first one's bytes count in the returned length, and a retry completes the frame.
+func TestStreamWritePartialErrorOnSecondWrite(t *testing.T) {
+	data := make([]byte, 3000)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	const accepted = 100 // bytes of the second Write that go out before the deadline expires
+	headerLen := len(getDataFrame(data)) - len(data)
+	inFirstWrite := firstWriteSize - headerLen
+
+	var buf bytes.Buffer
+	var sizes []int
+	deadlineExpired := true
+	mockCtrl := gomock.NewController(t)
+	qstr := NewMockDatagramStream(mockCtrl)
+	qstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
+	qstr.EXPECT().Write(gomock.Any()).DoAndReturn(func(b []byte) (int, error) {
+		sizes = append(sizes, len(b))
+		if deadlineExpired && len(sizes) == 2 {
+			n, _ := buf.Write(b[:accepted])
+			return n, os.ErrDeadlineExceeded
+		}
+		return buf.Write(b)
+	}).AnyTimes()
+	str := newStream(qstr, nil, nil, nil)
+
+	n, err := str.Write(data)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.Equal(t, []int{firstWriteSize, len(data) - inFirstWrite}, sizes)
+	require.Equal(t, inFirstWrite+accepted, n)
+
+	// retry, as an application would after extending the write deadline:
+	// the unfinished DATA frame is completed, and a new one is started for the rest
+	deadlineExpired = false
+	rest := slices.Concat(data[n:], []byte("baz"))
+	m, err := str.Write(rest)
+	require.NoError(t, err)
+	require.Equal(t, len(rest), m)
+	require.Equal(t, append(getDataFrame(data), getDataFrame([]byte("baz"))...), buf.Bytes())
+}
+
 func TestStreamWriteRetry(t *testing.T) {
 	data := []byte("foobar")
 	for cut := range len(getDataFrame(data)) {
@@ -252,8 +327,8 @@ func TestStreamTryWriteAllAfterPartialWrite(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	qstr := NewMockDatagramStream(mockCtrl)
 	qstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
-	qstr.EXPECT().Write((&dataFrame{Length: 6}).Append(nil)).DoAndReturn(io.Discard.Write)
-	qstr.EXPECT().Write([]byte("foobar")).Return(2, os.ErrDeadlineExceeded)
+	// the header and the payload leave in one Write, which fails after the 2-byte header and 2 bytes of payload
+	qstr.EXPECT().Write(getDataFrame([]byte("foobar"))).Return(4, os.ErrDeadlineExceeded)
 	str := newStream(qstr, nil, nil, nil)
 	_, err := str.Write([]byte("foobar"))
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
@@ -271,8 +346,7 @@ func TestStreamCloseAfterPartialWrite(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	qstr := NewMockDatagramStream(mockCtrl)
 	qstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
-	qstr.EXPECT().Write((&dataFrame{Length: 6}).Append(nil)).DoAndReturn(io.Discard.Write)
-	qstr.EXPECT().Write([]byte("foobar")).Return(2, os.ErrDeadlineExceeded)
+	qstr.EXPECT().Write(getDataFrame([]byte("foobar"))).Return(4, os.ErrDeadlineExceeded)
 	str := newStream(qstr, nil, nil, nil)
 	_, err := str.Write([]byte("foobar"))
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
