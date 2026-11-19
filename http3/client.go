@@ -277,6 +277,9 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 	c.rawConn.AddQlogProducer()
 	defer c.rawConn.RemoveQlogProducer()
 
+	// Use this body, and not req.Body, from here on: once the application closes the response,
+	// it can reuse the request, and the goroutines below keep running.
+	body := shareClose(req.Body)
 	reqDone := make(chan struct{})
 	str, err := c.openRequestStream(req.Context(), reqDone)
 	if err != nil {
@@ -286,18 +289,62 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 	// Request Cancellation:
 	// This go routine keeps running even after RoundTripOpt() returns.
 	// It is shut down when the application is done processing the body.
+	respEOF := make(chan struct{})
+	str.respEOF = respEOF
+	sendStarted := make(chan struct{}) // closed when a goroutine starts sending the request body
+	senderDone := make(chan struct{})  // closed once no goroutine is sending the request body anymore
+	// closeBody closes the request body to unblock the goroutine that sends it. When no goroutine
+	// sends it, the request failed before the body was used, and the caller closes it (see Transport.RoundTripOpt).
+	closeBody := func() {
+		select {
+		case <-sendStarted:
+		case <-senderDone:
+			select {
+			case <-sendStarted:
+			default:
+				return
+			}
+		}
+		body.Close()
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		if body != nil {
+			// The peer stopped reading the request, or the stream failed: nobody reads the body anymore.
+			// Closing the stream's write side ourselves, once the body is sent, doesn't count.
+			stop := context.AfterFunc(str.Context(), func() {
+				if !errors.Is(context.Cause(str.Context()), quic.ErrStreamClosed) {
+					closeBody()
+				}
+			})
+			defer stop()
+		}
 		select {
 		case <-req.Context().Done():
 			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		case <-reqDone:
+		case <-respEOF:
+			// The server ended the response. A request body that is still being sent continues,
+			// until the application closes the response or cancels the request, like in net/http's HTTP/2 client.
+			// Once the body is sent, or sending it failed, nothing is left to unblock.
+			select {
+			case <-req.Context().Done():
+				str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+			case <-reqDone:
+			case <-senderDone:
+				return
+			}
+		}
+		// The request is over. Closing its body unblocks a Read that the goroutine
+		// sending the body is waiting in, which no stream reset can interrupt.
+		if body != nil {
+			closeBody()
 		}
 	}()
 
-	rsp, err := c.doRequest(req, str)
+	rsp, err := c.doRequest(req, body, str, sendStarted, senderDone)
 	if err != nil { // if any error occurred
 		close(reqDone)
 		<-done
@@ -354,22 +401,42 @@ func (r *cancelingReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
+// closeOnceBody is a request body that is closed once, however many callers close it:
+// the goroutine that sends the body and the goroutine that watches the request.
+type closeOnceBody struct {
+	io.ReadCloser
+	once sync.Once
+	err  error
+}
+
+func (b *closeOnceBody) Close() error {
+	b.once.Do(func() { b.err = b.ReadCloser.Close() })
+	return b.err
+}
+
+// shareClose returns a body that closes b once. It returns nil for a nil body.
+func shareClose(b io.ReadCloser) io.ReadCloser {
+	if b == nil {
+		return nil
+	}
+	return &closeOnceBody{ReadCloser: b}
+}
+
 func (c *ClientConn) sendRequestBody(str *RequestStream, body io.ReadCloser, contentLength int64) error {
 	defer body.Close()
-	buf := make([]byte, bodyCopyBufferSize)
 	sr := &cancelingReader{str: str, r: body}
 	if contentLength == -1 {
-		_, err := io.CopyBuffer(str, sr, buf)
+		_, err := str.ReadFrom(sr)
 		return err
 	}
 
 	// make sure we don't send more bytes than the content length
-	n, err := io.CopyBuffer(str, io.LimitReader(sr, contentLength), buf)
+	n, err := str.ReadFrom(io.LimitReader(sr, contentLength))
 	if err != nil {
 		return err
 	}
 	var extra int64
-	extra, err = io.CopyBuffer(io.Discard, sr, buf)
+	extra, err = io.Copy(io.Discard, sr)
 	n += extra
 	if n > contentLength {
 		str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
@@ -378,7 +445,9 @@ func (c *ClientConn) sendRequestBody(str *RequestStream, body io.ReadCloser, con
 	return err
 }
 
-func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Response, error) {
+// doRequest closes sendStarted when it starts a goroutine that sends the request body, and senderDone
+// when that goroutine ends or when none was started. body is the request's body.
+func (c *ClientConn) doRequest(req *http.Request, body io.ReadCloser, str *RequestStream, sendStarted, senderDone chan<- struct{}) (*http.Response, error) {
 	trace := httptrace.ContextClientTrace(req.Context())
 	var sendingReqFailed bool
 	if err := str.sendRequestHeader(req); err != nil {
@@ -388,21 +457,28 @@ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Res
 		}
 		sendingReqFailed = true
 	}
+	var sendingBody bool
 	if !sendingReqFailed {
-		if req.Body == nil {
+		if body == nil {
 			traceWroteRequest(trace, nil)
 			str.Close()
 		} else {
 			// send the request body asynchronously
+			sendingBody = true
+			// Read what the goroutine needs from the request now: once the application closes the
+			// response, it can reuse the request while the goroutine is still running.
+			contentLength := int64(-1)
+			// According to the documentation for http.Request.ContentLength,
+			// a value of 0 with a non-nil Body is also treated as unknown content length.
+			if req.ContentLength > 0 {
+				contentLength = req.ContentLength
+			}
+			trailerReq := &http.Request{Method: req.Method, Trailer: req.Trailer}
+			close(sendStarted)
 			go func() {
+				defer close(senderDone)
 				defer str.Close()
-				contentLength := int64(-1)
-				// According to the documentation for http.Request.ContentLength,
-				// a value of 0 with a non-nil Body is also treated as unknown content length.
-				if req.ContentLength > 0 {
-					contentLength = req.ContentLength
-				}
-				err := c.sendRequestBody(str, req.Body, contentLength)
+				err := c.sendRequestBody(str, body, contentLength)
 				traceWroteRequest(trace, err)
 				if err != nil {
 					if c.logger != nil {
@@ -411,8 +487,8 @@ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Res
 					return
 				}
 
-				if len(req.Trailer) > 0 {
-					if err := str.sendRequestTrailer(req); err != nil {
+				if len(trailerReq.Trailer) > 0 {
+					if err := str.sendRequestTrailer(trailerReq); err != nil {
 						if c.logger != nil {
 							c.logger.Debug("error writing trailers", "error", err)
 						}
@@ -420,6 +496,9 @@ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Res
 				}
 			}()
 		}
+	}
+	if !sendingBody {
+		close(senderDone)
 	}
 
 	// copy from net/http: support 1xx responses

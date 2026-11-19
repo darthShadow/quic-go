@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -15,6 +16,10 @@ import (
 
 	"github.com/quic-go/qpack"
 )
+
+// firstWriteSize is the size of a full QUIC packet buffer (protocol.MaxPacketBufferSize, which this package can't import):
+// the most that the Write that starts a DATA frame carries, so that it fills one packet.
+const firstWriteSize = 1452
 
 type datagramStream interface {
 	io.ReadWriteCloser
@@ -44,6 +49,9 @@ type Stream struct {
 	// the DATA frame being written: the unwritten part of its header, and the payload bytes still to write
 	frameHeader           []byte
 	bytesUnwrittenInFrame uint64
+	droppedWrite          bool // set when a Write sent nothing of its DATA frame and failed, until a later Write sends data
+	// holds a DATA frame header and the first bytes of its payload for one Write; allocated by the first such Write and reused
+	firstWrite []byte
 
 	qlogger qlogwriter.Recorder
 
@@ -274,6 +282,13 @@ func (s *Stream) hasUnfinishedFrame() bool {
 	return s.bytesUnwrittenInFrame > 0
 }
 
+// hasDroppedWrite reports whether the last Write that had data failed without sending any of it.
+// The stream holds no unfinished frame then, so the next Write starts a new one,
+// but a response that ends here is missing the data of that Write.
+func (s *Stream) hasDroppedWrite() bool {
+	return s.droppedWrite
+}
+
 // Write writes data to the stream.
 //
 // It can only be used after the response header has been sent.
@@ -300,25 +315,69 @@ func (s *Stream) Write(b []byte) (int, error) {
 
 	l := len(b) - n
 	s.frameHeader = (&dataFrame{Length: uint64(l)}).Append(s.frameHeader[:0])
+	headerLen := len(s.frameHeader)
 	s.bytesUnwrittenInFrame = uint64(l)
+	s.droppedWrite = false
+	m, err := s.continueDataFrame(b[n:])
+	// If nothing of the new DATA frame was written, the next Write starts a new one.
+	// A response that ends before one does is still incomplete, see hasDroppedWrite.
+	if err != nil && m == 0 && len(s.frameHeader) == headerLen {
+		s.frameHeader = s.frameHeader[:0]
+		s.bytesUnwrittenInFrame = 0
+		s.droppedWrite = true
+		return n, err
+	}
 	if s.qlogger != nil {
 		s.qlogger.RecordEvent(qlog.FrameCreated{
 			StreamID: s.StreamID(),
 			Raw: qlog.RawInfo{
-				Length:        len(s.frameHeader) + l,
+				Length:        headerLen + l,
 				PayloadLength: l,
 			},
 			Frame: qlog.Frame{Frame: qlog.DataFrame{}},
 		})
 	}
-	m, err := s.continueDataFrame(b[n:])
 	return n + m, err
+}
+
+// copyChunkSize is the largest chunk that ReadFrom passes to Write.
+const copyChunkSize = 128 << 10
+
+var copyChunkPool = sync.Pool{New: func() any { return new([copyChunkSize]byte) }}
+
+// copyChunks copies src to w through a pooled buffer, passing what each src.Read returns to w.Write.
+// The wrappers hide w's ReadFrom, which would call copyChunks again, and src's WriteTo,
+// which picks its own chunk size: *os.File's falls back to io.Copy's 32 KiB buffer.
+func copyChunks(w io.Writer, src io.Reader) (int64, error) {
+	buf := copyChunkPool.Get().(*[copyChunkSize]byte)
+	defer copyChunkPool.Put(buf)
+	return io.CopyBuffer(struct{ io.Writer }{w}, struct{ io.Reader }{src}, buf[:])
+}
+
+// ReadFrom copies data from r to the stream, with one Write for each non-empty r.Read,
+// which returns up to 128 KiB. It never waits for r to fill a chunk.
+// It can only be used after the response header has been sent.
+// io.Copy uses ReadFrom unless r implements io.WriterTo.
+// The write deadline doesn't interrupt a Read blocked on r.
+// A type that embeds *Stream and overrides Write must also override ReadFrom,
+// or io.Copy bypasses its Write.
+func (s *Stream) ReadFrom(r io.Reader) (int64, error) {
+	return copyChunks(s, r)
 }
 
 // continueDataFrame writes the unwritten part of the DATA frame header,
 // followed by as much of b as fits into the frame's payload.
 func (s *Stream) continueDataFrame(b []byte) (int, error) {
-	if len(s.frameHeader) > 0 {
+	payload := b[:min(uint64(len(b)), s.bytesUnwrittenInFrame)]
+	var written int
+	switch {
+	case len(s.frameHeader) > 0 && len(payload) > 0:
+		var err error
+		if written, err = s.writeHeaderAndStart(payload); err != nil || written == len(payload) {
+			return written, err
+		}
+		payload = payload[written:]
+	case len(s.frameHeader) > 0:
 		n, err := s.writeUnframed(s.frameHeader)
 		if err != nil {
 			s.frameHeader = s.frameHeader[n:]
@@ -326,9 +385,29 @@ func (s *Stream) continueDataFrame(b []byte) (int, error) {
 		}
 		s.frameHeader = s.frameHeader[:0]
 	}
-	n, err := s.writeUnframed(b[:min(uint64(len(b)), s.bytesUnwrittenInFrame)])
+	n, err := s.writeUnframed(payload)
 	s.bytesUnwrittenInFrame -= uint64(n)
-	return n, err
+	return written + n, err
+}
+
+// writeHeaderAndStart writes the unwritten part of the DATA frame header together with the first bytes of payload.
+// A header written alone leaves in a packet of its own and ends the batch of packets that share a send call.
+// It returns how many bytes of payload were written.
+func (s *Stream) writeHeaderAndStart(payload []byte) (int, error) {
+	if s.firstWrite == nil {
+		s.firstWrite = make([]byte, 0, firstWriteSize)
+	}
+	headerLen := len(s.frameHeader)
+	start := payload[:min(len(payload), firstWriteSize-headerLen)]
+	n, err := s.writeUnframed(append(append(s.firstWrite[:0], s.frameHeader...), start...))
+	if err != nil && n < headerLen {
+		s.frameHeader = s.frameHeader[n:]
+		return 0, err
+	}
+	s.frameHeader = s.frameHeader[:0]
+	written := max(n-headerLen, 0)
+	s.bytesUnwrittenInFrame -= uint64(written)
+	return written, err
 }
 
 // TryWriteAll writes b in a DATA frame if the entire frame can be queued immediately.
@@ -453,6 +532,7 @@ type RequestStream struct {
 
 	requestWriter      *requestWriter
 	reqDone            chan<- struct{}
+	respEOF            chan<- struct{} // closed when the response body returns io.EOF
 	disableCompression bool
 
 	sentRequest   bool
@@ -507,6 +587,17 @@ func (s *RequestStream) Write(b []byte) (int, error) {
 		return 0, errors.New("http3: invalid use of RequestStream.Write before SendRequestHeader")
 	}
 	return s.str.Write(b)
+}
+
+// ReadFrom copies data from r to the stream, with one Write for each non-empty r.Read,
+// which returns up to 128 KiB. It never waits for r to fill a chunk.
+// It can only be used after the request has been sent using [RequestStream.SendRequestHeader].
+// io.Copy uses ReadFrom unless r implements io.WriterTo.
+// The write deadline doesn't interrupt a Read blocked on r.
+// A type that embeds *RequestStream and overrides Write must also override ReadFrom,
+// or io.Copy bypasses its Write.
+func (s *RequestStream) ReadFrom(r io.Reader) (int64, error) {
+	return copyChunks(s, r)
 }
 
 // TryWriteAll writes b if the entire DATA frame can be queued immediately.
@@ -664,6 +755,7 @@ func (s *RequestStream) ReadResponse() (*http.Response, error) {
 		s.str.rejectTrailer()
 	}
 	respBody := newResponseBody(s.str, contentLength, &res.Trailer, s.reqDone)
+	respBody.respEOF = s.respEOF
 
 	// Rules for when to set Content-Length are defined in https://tools.ietf.org/html/rfc7230#section-3.3.2.
 	if (isInformational || isNoContent || isSuccessfulConnect) && res.ContentLength == -1 {

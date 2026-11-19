@@ -110,10 +110,14 @@ type hijackableBody struct {
 	body body
 
 	// only set for the http.Response
-	// The channel is closed when the user is done with this response:
-	// either when Read() errors, or when Close() is called.
+	// reqDone is closed when the user is done with this response:
+	// either when Read() fails with an error other than io.EOF, or when Close() is called.
 	reqDone     chan<- struct{}
 	reqDoneOnce sync.Once
+	// respEOF is closed when Read() returns io.EOF, i.e. when the response ended cleanly.
+	// The user might still have to close the response.
+	respEOF     chan<- struct{}
+	respEOFOnce sync.Once
 }
 
 var _ io.ReadCloser = &hijackableBody{}
@@ -127,10 +131,21 @@ func newResponseBody(str *Stream, contentLength int64, trailer *http.Header, don
 
 func (r *hijackableBody) Read(b []byte) (int, error) {
 	n, err := r.body.Read(b)
-	if err != nil {
+	switch {
+	case err == io.EOF:
+		r.responseEnded()
+	case err != nil:
 		r.requestDone()
 	}
 	return n, err
+}
+
+func (r *hijackableBody) responseEnded() {
+	if r.respEOF != nil {
+		r.respEOFOnce.Do(func() {
+			close(r.respEOF)
+		})
+	}
 }
 
 func (r *hijackableBody) requestDone() {
