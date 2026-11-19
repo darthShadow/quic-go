@@ -10,6 +10,7 @@ import (
 	"github.com/quic-go/quic-go/internal/handshake"
 	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
+	"github.com/quic-go/quic-go/internal/udp"
 	"github.com/quic-go/quic-go/internal/utils"
 
 	"go.uber.org/mock/gomock"
@@ -55,7 +56,7 @@ func TestBBRConnectionDisablesECN(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				ctrl := gomock.NewController(t)
 				transport := NewMockSendConn(ctrl)
-				transport.EXPECT().capabilities().Return(connCapabilities{ECN: true}).AnyTimes()
+				transport.EXPECT().capabilities().Return(udp.Capabilities{ECN: true}).AnyTimes()
 				transport.EXPECT().LocalAddr().Return(&net.UDPAddr{Port: 1234}).AnyTimes()
 				transport.EXPECT().RemoteAddr().Return(&net.UDPAddr{Port: 4321}).AnyTimes()
 				config := populateConfig(&Config{DisablePathMTUDiscovery: true})
