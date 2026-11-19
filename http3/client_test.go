@@ -8,6 +8,10 @@ import (
 	mrand "math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -671,6 +675,329 @@ func TestClientRequestCancellation(t *testing.T) {
 	requestCancel()
 
 	expectStreamWriteReset(t, str, quic.StreamErrorCode(ErrCodeRequestCanceled))
+}
+
+// blockedBody is a request body. Its Read returns the data, or blocks until Close is called if there is none.
+// It counts its Close calls: the client must close a request body once.
+type blockedBody struct {
+	data        io.Reader
+	closeGate   chan struct{} // if set, Close blocks until the gate is closed
+	closeEntry  chan struct{} // if closeGate is set, closed when Close is first called
+	entryOnce   sync.Once
+	closes      atomic.Int32
+	readOnce    sync.Once
+	unblockOnce sync.Once
+	readStarted chan struct{}
+	closed      chan struct{} // closed by the first Close
+	secondClose chan struct{} // closed by the second Close
+	readDone    chan struct{}
+}
+
+func newBlockedBody() *blockedBody {
+	return &blockedBody{
+		readStarted: make(chan struct{}),
+		closed:      make(chan struct{}),
+		secondClose: make(chan struct{}),
+		readDone:    make(chan struct{}),
+	}
+}
+
+func (b *blockedBody) Read(p []byte) (int, error) {
+	if b.data != nil {
+		return b.data.Read(p)
+	}
+	b.readOnce.Do(func() { close(b.readStarted) })
+	<-b.closed
+	defer close(b.readDone)
+	return 0, io.ErrClosedPipe
+}
+
+func (b *blockedBody) Close() error {
+	if b.closeGate != nil {
+		b.entryOnce.Do(func() { close(b.closeEntry) })
+		<-b.closeGate
+	}
+	switch b.closes.Add(1) {
+	case 1:
+		b.unblock()
+	case 2:
+		close(b.secondClose)
+	}
+	return nil
+}
+
+// unblock releases a blocked Read without counting as a Close call.
+func (b *blockedBody) unblock() {
+	b.unblockOnce.Do(func() { close(b.closed) })
+}
+
+// requireClosedOnce fails the test if the body gets a second Close call soon after the first.
+func (b *blockedBody) requireClosedOnce(t *testing.T) {
+	t.Helper()
+	select {
+	case <-b.secondClose:
+		t.Fatal("the request body was closed twice")
+	case <-time.After(scaleDuration(50 * time.Millisecond)):
+	}
+	require.EqualValues(t, 1, b.closes.Load())
+}
+
+// A Read of the request body that blocks must return when the request ends,
+// after the response header arrived, or the goroutine sending the body never exits.
+// The request ends when its context is canceled, or when the response is closed or fails.
+func TestClientRequestEndInterruptsBlockedBodyRead(t *testing.T) {
+	t.Run("context canceled", func(t *testing.T) {
+		testClientBlockedBody(t, false, func(cancel context.CancelFunc, _ *http.Response, _ *quic.Stream) { cancel() })
+	})
+	t.Run("response body closed", func(t *testing.T) {
+		testClientBlockedBody(t, false, func(_ context.CancelFunc, rsp *http.Response, _ *quic.Stream) { rsp.Body.Close() })
+	})
+	t.Run("peer stops reading the request", func(t *testing.T) {
+		testClientBlockedBody(t, false, func(_ context.CancelFunc, _ *http.Response, str *quic.Stream) {
+			str.CancelRead(quic.StreamErrorCode(ErrCodeNoError))
+		})
+	})
+	t.Run("response body read fails", func(t *testing.T) {
+		testClientBlockedBody(t, false, func(_ context.CancelFunc, rsp *http.Response, str *quic.Stream) {
+			str.CancelWrite(quic.StreamErrorCode(ErrCodeInternalError))
+			_, err := io.ReadAll(rsp.Body)
+			require.Error(t, err)
+		})
+	})
+}
+
+// A response that ends cleanly doesn't end a request body that is still being sent:
+// it continues until the application closes the response or cancels the request.
+func TestClientResponseEOFKeepsBlockedBodyRead(t *testing.T) {
+	t.Run("context canceled", func(t *testing.T) {
+		testClientBlockedBody(t, true, func(cancel context.CancelFunc, _ *http.Response, _ *quic.Stream) { cancel() })
+	})
+	t.Run("response body closed", func(t *testing.T) {
+		testClientBlockedBody(t, true, func(_ context.CancelFunc, rsp *http.Response, _ *quic.Stream) { rsp.Body.Close() })
+	})
+}
+
+// testClientBlockedBody sends a request whose body blocks in Read, and answers with a response header.
+// If eof is set, the server ends the response and the client reads it to its end, which must not unblock the body.
+// end then ends the request, which must unblock the Read.
+func testClientBlockedBody(t *testing.T, eof bool, end func(cancel context.CancelFunc, rsp *http.Response, str *quic.Stream)) {
+	clientConn, serverConn := newConnPair(t)
+
+	body := newBlockedBody()
+	t.Cleanup(body.unblock) // don't leak the goroutine when the test fails
+	requestCtx, requestCancel := context.WithCancel(context.Background())
+	defer requestCancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, "http://quic-go.net", body)
+	require.NoError(t, err)
+
+	rspChan := make(chan *http.Response, 1)
+	go func() {
+		rsp, err := (&Transport{}).NewClientConn(clientConn).RoundTrip(req)
+		if err != nil {
+			t.Error(err)
+		}
+		rspChan <- rsp
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	str, err := serverConn.AcceptStream(ctx)
+	require.NoError(t, err)
+	_, err = str.Write(encodeResponse(t, http.StatusTeapot))
+	require.NoError(t, err)
+
+	var rsp *http.Response
+	select {
+	case rsp = <-rspChan:
+		require.NotNil(t, rsp)
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for the response")
+	}
+	select {
+	case <-body.readStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for the body read")
+	}
+
+	if eof {
+		require.NoError(t, str.Close())
+		data, err := io.ReadAll(rsp.Body)
+		require.NoError(t, err)
+		require.Empty(t, data)
+		select {
+		case <-body.closed:
+			t.Fatal("the response ended cleanly, but the request body was closed")
+		case <-time.After(scaleDuration(50 * time.Millisecond)):
+		}
+	}
+
+	end(requestCancel, rsp, str)
+	select {
+	case <-body.readDone:
+	case <-time.After(time.Second):
+		t.Fatal("the request ended, but its body read is still blocked")
+	}
+	body.requireClosedOnce(t)
+}
+
+// startUpload sends a request with body and gets a response header from the server.
+// prep changes the request before it is sent. The test must set body.data, or the body blocks in Read.
+// It returns the request, its response and the server's stream.
+func startUpload(t *testing.T, body *blockedBody, prep func(*http.Request)) (*http.Request, *http.Response, *quic.Stream) {
+	t.Helper()
+	clientConn, serverConn := newConnPair(t)
+	req, err := http.NewRequest(http.MethodPost, "http://quic-go.net", body)
+	require.NoError(t, err)
+	if prep != nil {
+		prep(req)
+	}
+
+	rspChan := make(chan *http.Response, 1)
+	go func() {
+		rsp, err := (&Transport{}).NewClientConn(clientConn).RoundTrip(req)
+		if err != nil {
+			t.Error(err)
+		}
+		rspChan <- rsp
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	str, err := serverConn.AcceptStream(ctx)
+	require.NoError(t, err)
+	_, err = str.Write(encodeResponse(t, http.StatusOK))
+	require.NoError(t, err)
+
+	select {
+	case rsp := <-rspChan:
+		require.NotNil(t, rsp)
+		return req, rsp, str
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for the response")
+	}
+	return nil, nil, nil
+}
+
+// uploadWithOpenResponse sends a request with a body that is read at once, and gets a response header.
+// It returns once the client finished sending the body and closed it.
+func uploadWithOpenResponse(t *testing.T, body *blockedBody) (*http.Request, *http.Response) {
+	t.Helper()
+	body.data = strings.NewReader("foo")
+	req, rsp, _ := startUpload(t, body, nil)
+	select {
+	case <-body.closed:
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for the client to close the request body")
+	}
+	return req, rsp
+}
+
+// The client closes a request body once, also when the application closes the response of a request that was sent.
+func TestClientRequestBodyClosedOnce(t *testing.T) {
+	body := newBlockedBody()
+	_, rsp := uploadWithOpenResponse(t, body)
+	require.NoError(t, rsp.Body.Close())
+	body.requireClosedOnce(t)
+}
+
+// After the application closes the response, it can reuse the request with a new body.
+// The client's goroutines of the first request must not close that body.
+func TestClientRequestReuseKeepsNewBody(t *testing.T) {
+	body := newBlockedBody()
+	req, rsp := uploadWithOpenResponse(t, body)
+	require.NoError(t, rsp.Body.Close())
+	next := newBlockedBody()
+	req.Body = next
+	select {
+	case <-next.closed:
+		t.Fatal("the new request body was closed")
+	case <-time.After(scaleDuration(50 * time.Millisecond)):
+	}
+}
+
+// After the application closes the response, it can reuse the request.
+// The goroutine that still sends the first request must not read the request again.
+func TestClientRequestReuseKeepsSendingState(t *testing.T) {
+	t.Run("trailer", func(t *testing.T) {
+		body := newBlockedBody()
+		body.data = strings.NewReader("foo")
+		body.closeGate = make(chan struct{})
+		body.closeEntry = make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(body.closeGate) }) }
+		t.Cleanup(release) // don't leak the goroutine when the test fails
+
+		req, rsp, str := startUpload(t, body, func(req *http.Request) {
+			req.Trailer = http.Header{"X-Checksum": {"foo"}}
+		})
+		// The client sent the body and is about to close it. It sends the trailers afterwards.
+		select {
+		case <-body.closeEntry:
+		case <-time.After(time.Second):
+			t.Fatal("timeout waiting for the client to close the request body")
+		}
+		require.NoError(t, rsp.Body.Close())
+		req.Trailer = nil
+		release()
+
+		str.SetReadDeadline(time.Now().Add(time.Second))
+		data, err := io.ReadAll(str)
+		require.NoError(t, err)
+		var headerFrames int
+		fp := frameParser{r: bytes.NewReader(data)}
+		for {
+			f, err := fp.ParseNext(nil)
+			if err != nil {
+				require.ErrorIs(t, err, io.EOF)
+				break
+			}
+			// ParseNext leaves the payload of HEADERS and DATA frames unread
+			var payloadLen uint64
+			switch f := f.(type) {
+			case *headersFrame:
+				headerFrames++
+				payloadLen = f.Length
+			case *dataFrame:
+				payloadLen = f.Length
+			}
+			_, err = io.CopyN(io.Discard, fp.r, int64(payloadLen))
+			require.NoError(t, err)
+		}
+		require.Equal(t, 2, headerFrames, "the request header and the trailers")
+	})
+
+	// The goroutine reads the content length when it starts. A write to the request then is a data race
+	// that only the race detector reports.
+	t.Run("content length", func(t *testing.T) {
+		body := newBlockedBody()
+		t.Cleanup(body.unblock) // don't leak the goroutine when the test fails
+		req, rsp, _ := startUpload(t, body, func(req *http.Request) { req.ContentLength = 3 })
+		require.NoError(t, rsp.Body.Close())
+		req.ContentLength = 0
+	})
+}
+
+// A request whose header can't be written, and whose response can't be read, is not closed by the client:
+// the caller closes the body of a failed request (see Transport.RoundTripOpt).
+func TestClientRequestHeaderWriteFailureLeavesBodyToCaller(t *testing.T) {
+	clientConn, serverConn := newConnPair(t)
+	body := newBlockedBody()
+	body.data = strings.NewReader("foo")
+	var closeConn sync.Once
+	trace := &httptrace.ClientTrace{
+		// called once the header write failed, before the client reads the response
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			closeConn.Do(func() { serverConn.CloseWithError(0, "") })
+		},
+	}
+	ctx := httptrace.WithClientTrace(context.Background(), trace)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://quic-go.net", body)
+	require.NoError(t, err)
+	req.Header = http.Header{"Invalid Name": {"foo"}} // can't be encoded
+
+	_, err = (&Transport{}).NewClientConn(clientConn).RoundTrip(req)
+	require.Error(t, err)
+	require.Zero(t, body.closes.Load(), "the client closed a request body it never sent")
 }
 
 func TestClientConnGoAway(t *testing.T) {
