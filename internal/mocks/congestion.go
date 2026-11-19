@@ -191,6 +191,78 @@ func (c *MockSendAlgorithmMaybeExitSlowStartCall) DoAndReturn(f func()) *MockSen
 	return c
 }
 
+// OnAckReceived mocks base method.
+func (m *MockSendAlgorithm) OnAckReceived(rcvTime monotime.Time) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "OnAckReceived", rcvTime)
+}
+
+// OnAckReceived indicates an expected call of OnAckReceived.
+func (mr *MockSendAlgorithmMockRecorder) OnAckReceived(rcvTime any) *MockSendAlgorithmOnAckReceivedCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "OnAckReceived", reflect.TypeOf((*MockSendAlgorithm)(nil).OnAckReceived), rcvTime)
+	return &MockSendAlgorithmOnAckReceivedCall{Call: call}
+}
+
+// MockSendAlgorithmOnAckReceivedCall wrap *gomock.Call
+type MockSendAlgorithmOnAckReceivedCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockSendAlgorithmOnAckReceivedCall) Return() *MockSendAlgorithmOnAckReceivedCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockSendAlgorithmOnAckReceivedCall) Do(f func(monotime.Time)) *MockSendAlgorithmOnAckReceivedCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockSendAlgorithmOnAckReceivedCall) DoAndReturn(f func(monotime.Time)) *MockSendAlgorithmOnAckReceivedCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// OnAppLimited mocks base method.
+func (m *MockSendAlgorithm) OnAppLimited(bytesInFlight protocol.ByteCount) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "OnAppLimited", bytesInFlight)
+}
+
+// OnAppLimited indicates an expected call of OnAppLimited.
+func (mr *MockSendAlgorithmMockRecorder) OnAppLimited(bytesInFlight any) *MockSendAlgorithmOnAppLimitedCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "OnAppLimited", reflect.TypeOf((*MockSendAlgorithm)(nil).OnAppLimited), bytesInFlight)
+	return &MockSendAlgorithmOnAppLimitedCall{Call: call}
+}
+
+// MockSendAlgorithmOnAppLimitedCall wrap *gomock.Call
+type MockSendAlgorithmOnAppLimitedCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockSendAlgorithmOnAppLimitedCall) Return() *MockSendAlgorithmOnAppLimitedCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockSendAlgorithmOnAppLimitedCall) Do(f func(protocol.ByteCount)) *MockSendAlgorithmOnAppLimitedCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockSendAlgorithmOnAppLimitedCall) DoAndReturn(f func(protocol.ByteCount)) *MockSendAlgorithmOnAppLimitedCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // OnCongestionEvent mocks base method.
 func (m *MockSendAlgorithm) OnCongestionEvent(number protocol.PacketNumber) {
 	m.ctrl.T.Helper()

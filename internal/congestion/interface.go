@@ -10,6 +10,12 @@ type SendAlgorithm interface {
 	TimeUntilSend() monotime.Time
 	HasPacingBudget(now monotime.Time) bool
 	OnPacketSent(sentTime monotime.Time, packetNumber protocol.PacketNumber, bytes protocol.ByteCount, isRetransmittable bool)
+	// OnAppLimited marks two consecutive empty send opportunities with no
+	// intervening Write, queued application data, pending Write, or flow-control limit.
+	OnAppLimited(bytesInFlight protocol.ByteCount)
+	// OnAckReceived reports the receive time of the ACK frame whose newly
+	// acknowledged packets follow in OnPacketAcked calls.
+	OnAckReceived(rcvTime monotime.Time)
 	CanSend(bytesInFlight protocol.ByteCount) bool
 	GetCongestionWindow() protocol.ByteCount
 	MaybeExitSlowStart()
