@@ -45,19 +45,24 @@ type frameSorterEntry struct {
 // A chunk is split in half when it grows too large,
 // and merged with a neighbor when they hold at most maxGapChunkLen/2 gaps together.
 type frameSorter struct {
-	queue   map[protocol.ByteCount]frameSorterEntry
-	readPos protocol.ByteCount
-	gaps    [][]byteInterval
-	numGaps int // the number of gaps in all chunks
+	// gapLimit overrides the gap limit when it is not zero.
+	gapLimit int
+	// flowController, when set, scales the gap limit with the stream receive window.
+	flowController *streamFlowController
+	queue          map[protocol.ByteCount]frameSorterEntry
+	readPos        protocol.ByteCount
+	gaps           [][]byteInterval
+	numGaps        int // the number of gaps in all chunks
 }
 
 var errDuplicateStreamData = errors.New("duplicate stream data")
 
 func newFrameSorter() *frameSorter {
 	return &frameSorter{
-		queue:   make(map[protocol.ByteCount]frameSorterEntry),
-		gaps:    [][]byteInterval{{{Start: 0, End: protocol.MaxByteCount}}},
-		numGaps: 1,
+		gapLimit: researchGapLimit(),
+		queue:    make(map[protocol.ByteCount]frameSorterEntry),
+		gaps:     [][]byteInterval{{{Start: 0, End: protocol.MaxByteCount}}},
+		numGaps:  1,
 	}
 }
 
@@ -182,12 +187,32 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 		}
 	}
 
-	if s.numGaps > maxStreamFrameSorterGaps {
+	observeGapCount(uint64(s.numGaps))
+	if protocol.ByteCount(s.numGaps) > s.currentGapLimit() {
+		recordGapAbort(s.gaps[0][0])
 		return errors.New("too many gaps in received data")
 	}
 
 	s.queue[start] = frameSorterEntry{Data: data, DoneCb: doneCb}
 	return nil
+}
+
+// currentGapLimit returns the largest number of gaps the sorter accepts.
+// An explicit gapLimit wins. A sorter attached to a stream flow controller allows
+// one gap per KiB of the current receive window, never fewer than the default.
+// The limit is a protocol.ByteCount so that a window of 2 TiB or more does not
+// wrap when int is 32 bits wide.
+func (s *frameSorter) currentGapLimit() protocol.ByteCount {
+	if s.gapLimit != 0 {
+		return protocol.ByteCount(s.gapLimit)
+	}
+	limit := protocol.ByteCount(maxStreamFrameSorterGaps)
+	if fc := s.flowController; fc != nil {
+		fc.mutex.Lock()
+		limit = max(limit, fc.receiveWindowSize/1024+1)
+		fc.mutex.Unlock()
+	}
+	return limit
 }
 
 // findGap returns the first gap that ends at or after offset.
