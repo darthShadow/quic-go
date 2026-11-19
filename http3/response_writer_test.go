@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -267,10 +268,10 @@ func TestResponseWriterDataRetry(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	qstr := NewMockDatagramStream(mockCtrl)
 	qstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
-	// the write deadline expires while writing the buffered response body
-	qstr.EXPECT().Write([]byte("foo")).DoAndReturn(func(b []byte) (int, error) {
-		buf.Write(b[:1])
-		return 1, os.ErrDeadlineExceeded
+	// the write deadline expires while writing the buffered response body: after its DATA frame header and 1 byte of payload
+	qstr.EXPECT().Write(getDataFrame([]byte("foo"))).DoAndReturn(func(b []byte) (int, error) {
+		n, _ := buf.Write(b[:len(getDataFrame(nil))+1])
+		return n, os.ErrDeadlineExceeded
 	})
 	qstr.EXPECT().Write(gomock.Any()).DoAndReturn(buf.Write).AnyTimes()
 	rw := newResponseWriter(newStream(qstr, nil, nil, nil), nil, http.MethodGet, nil)
@@ -346,6 +347,168 @@ func TestResponseWriterConnect(t *testing.T) {
 	rw.flushTrailers()
 	require.Equal(t, []string{"404"}, decodeHeader(t, &buf)[":status"])
 	require.Equal(t, []string{"bar"}, decodeHeader(t, &buf)["foo"])
+}
+
+// decodedResponse is what a client parses from the bytes a response writer sent.
+type decodedResponse struct {
+	Headers [][]string // the fields of each HEADERS frame, sorted
+	Body    []byte
+}
+
+// decodeResponse also returns the length of the longest DATA frame.
+func decodeResponse(t *testing.T, r io.Reader) (_ decodedResponse, longestData uint64) {
+	t.Helper()
+
+	var res decodedResponse
+	fp := frameParser{r: r}
+	for {
+		frame, err := fp.ParseNext(nil)
+		if err == io.EOF {
+			return res, longestData
+		}
+		require.NoError(t, err)
+		switch f := frame.(type) {
+		case *headersFrame:
+			data := make([]byte, f.Length)
+			_, err = io.ReadFull(r, data)
+			require.NoError(t, err)
+			var fields []string
+			for _, hf := range decodeQpackHeaderFields(t, data) {
+				fields = append(fields, hf.Name+": "+hf.Value)
+			}
+			slices.Sort(fields)
+			res.Headers = append(res.Headers, fields)
+		case *dataFrame:
+			longestData = max(longestData, f.Length)
+			data := make([]byte, f.Length)
+			_, err = io.ReadFull(r, data)
+			require.NoError(t, err)
+			res.Body = append(res.Body, data...)
+		default:
+			require.Failf(t, "unexpected frame", "%T", frame)
+		}
+	}
+}
+
+// ReadFrom behaves like the same copy through Write: same response, same errors.
+func TestResponseWriterReadFrom(t *testing.T) {
+	const declaredLen = 64 << 10
+	big := make([]byte, 300<<10)
+	for i := range big {
+		big[i] = byte(i * 7)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		method string
+		setup  func(t *testing.T, rw *responseWriter)
+		body   []byte
+		// the error both copies return
+		wantErr error
+		// ReadFrom sends a DATA frame longer than 32 KiB
+		wantLongFrame bool
+	}{
+		{name: "small body", method: http.MethodGet, body: []byte("<html>foobar</html>")},
+		{name: "large body", method: http.MethodGet, body: big, wantLongFrame: true},
+		{name: "empty body", method: http.MethodGet},
+		{name: "HEAD", method: http.MethodHead, body: big},
+		{
+			name:    "204",
+			method:  http.MethodGet,
+			setup:   func(_ *testing.T, rw *responseWriter) { rw.WriteHeader(http.StatusNoContent) },
+			body:    []byte("foobar"),
+			wantErr: http.ErrBodyNotAllowed,
+		},
+		{
+			name:   "explicit content type",
+			method: http.MethodGet,
+			setup:  func(_ *testing.T, rw *responseWriter) { rw.Header().Set("Content-Type", "application/octet-stream") },
+			body:   big,
+		},
+		{
+			name:   "trailers",
+			method: http.MethodGet,
+			setup:  func(_ *testing.T, rw *responseWriter) { rw.Header().Set(http.TrailerPrefix+"Foo", "bar") },
+			body:   big,
+		},
+		{
+			name:   "after HTTPStream",
+			method: http.MethodGet,
+			setup: func(t *testing.T, rw *responseWriter) {
+				rw.WriteHeader(http.StatusOK)
+				require.NoError(t, rw.FlushError())
+				rw.HTTPStream()
+			},
+			body:    []byte("foobar"),
+			wantErr: http.ErrHijacked,
+		},
+		{
+			name:   "Content-Length met",
+			method: http.MethodGet,
+			setup:  func(_ *testing.T, rw *responseWriter) { rw.Header().Set("Content-Length", strconv.Itoa(len(big))) },
+			body:   big,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := func(copyInto func(rw *responseWriter, src io.Reader) (int64, error)) (int64, decodedResponse, uint64, error) {
+				var buf bytes.Buffer
+				mockCtrl := gomock.NewController(t)
+				qstr := NewMockDatagramStream(mockCtrl)
+				qstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
+				qstr.EXPECT().Write(gomock.Any()).DoAndReturn(buf.Write).AnyTimes()
+				rw := newResponseWriter(newStream(qstr, nil, nil, nil), nil, tc.method, nil)
+				rw.Header().Set("Date", "today") // the writer stamps the current time otherwise
+				if tc.setup != nil {
+					tc.setup(t, rw)
+				}
+				n, err := copyInto(rw, bytes.NewReader(tc.body))
+				require.NoError(t, rw.Finish())
+				rw.flushTrailers()
+				res, longest := decodeResponse(t, &buf)
+				return n, res, longest, err
+			}
+			// the sources hide their WriteTo, so that io.Copy reaches ReadFrom
+			viaReadFrom := func(rw *responseWriter, src io.Reader) (int64, error) {
+				return io.Copy(rw, struct{ io.Reader }{src})
+			}
+			viaWrite := func(rw *responseWriter, src io.Reader) (int64, error) {
+				return io.Copy(struct{ io.Writer }{rw}, struct{ io.Reader }{src})
+			}
+
+			n, got, longest, err := run(viaReadFrom)
+			wantN, want, _, wantErr := run(viaWrite)
+			require.Equal(t, want, got)
+			if tc.wantLongFrame {
+				require.Greater(t, longest, uint64(32<<10))
+			}
+			require.Equal(t, wantN, n)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.ErrorIs(t, wantErr, tc.wantErr)
+		})
+	}
+
+	// A source that runs past the declared length: the chunk that crosses it is not sent.
+	// Copying through Write sends up to 32 KiB less than the declared length. Here, one Read returns the whole source.
+	t.Run("Content-Length overrun", func(t *testing.T) {
+		src := make([]byte, 96<<10)
+		for i := range src {
+			src[i] = byte(i * 7)
+		}
+		var buf bytes.Buffer
+		mockCtrl := gomock.NewController(t)
+		qstr := NewMockDatagramStream(mockCtrl)
+		qstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
+		qstr.EXPECT().Write(gomock.Any()).DoAndReturn(buf.Write).AnyTimes()
+		rw := newResponseWriter(newStream(qstr, nil, nil, nil), nil, http.MethodGet, nil)
+		rw.Header().Set("Content-Length", strconv.Itoa(declaredLen))
+
+		_, err := io.Copy(rw, struct{ io.Reader }{bytes.NewReader(src)})
+		require.ErrorIs(t, err, http.ErrContentLength)
+		require.NoError(t, rw.Finish())
+		res, _ := decodeResponse(t, &buf)
+		require.LessOrEqual(t, len(res.Body), declaredLen)
+		require.True(t, bytes.HasPrefix(src, res.Body), "the body is not a prefix of the source")
+	})
 }
 
 func TestResponseWriterContentLengthRetry(t *testing.T) {

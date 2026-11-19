@@ -356,20 +356,19 @@ func (r *cancelingReader) Read(b []byte) (int, error) {
 
 func (c *ClientConn) sendRequestBody(str *RequestStream, body io.ReadCloser, contentLength int64) error {
 	defer body.Close()
-	buf := make([]byte, bodyCopyBufferSize)
 	sr := &cancelingReader{str: str, r: body}
 	if contentLength == -1 {
-		_, err := io.CopyBuffer(str, sr, buf)
+		_, err := str.ReadFrom(sr)
 		return err
 	}
 
 	// make sure we don't send more bytes than the content length
-	n, err := io.CopyBuffer(str, io.LimitReader(sr, contentLength), buf)
+	n, err := str.ReadFrom(io.LimitReader(sr, contentLength))
 	if err != nil {
 		return err
 	}
 	var extra int64
-	extra, err = io.CopyBuffer(io.Discard, sr, buf)
+	extra, err = io.Copy(io.Discard, sr)
 	n += extra
 	if n > contentLength {
 		str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))

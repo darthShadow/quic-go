@@ -2,6 +2,7 @@ package quic
 
 import (
 	"context"
+	"io"
 	"net"
 	"os"
 	"sync"
@@ -142,6 +143,14 @@ func (s *Stream) Peek(b []byte) (int, error) {
 // If the stream was closed, the error is [ErrStreamClosed].
 func (s *Stream) Write(p []byte) (int, error) {
 	return s.sendStr.Write(p)
+}
+
+// ReadFrom copies data from r to the send direction of the stream.
+// See [SendStream.ReadFrom] for details.
+// A type that embeds *Stream and overrides Write must also override ReadFrom,
+// or io.Copy bypasses its Write.
+func (s *Stream) ReadFrom(r io.Reader) (int64, error) {
+	return s.sendStr.ReadFrom(r)
 }
 
 // WriteWithLimit writes data to the stream, subject to an additional send limit.
