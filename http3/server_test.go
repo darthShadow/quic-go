@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"sync"
 	"testing"
@@ -529,6 +530,42 @@ func TestServerHandlerReturnsMidFrame(t *testing.T) {
 
 	select {
 	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("timeout")
+	}
+	str.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = io.ReadAll(str)
+	require.ErrorIs(t, err, &quic.StreamError{StreamID: str.StreamID(), ErrorCode: quic.StreamErrorCode(ErrCodeRequestCanceled), Remote: true})
+}
+
+// A Write that fails without sending any of its data leaves no unfinished DATA frame,
+// but a handler that returns after it has left the response incomplete: the stream is reset, not finished.
+func TestServerHandlerReturnsAfterFailedWrite(t *testing.T) {
+	clientConn, serverConn := newConnPair(t)
+	str, err := clientConn.OpenStream()
+	require.NoError(t, err)
+	_, err = str.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
+	require.NoError(t, err)
+	require.NoError(t, str.Close())
+
+	writeErr := make(chan error, 1)
+	s := &Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rc := http.NewResponseController(w)
+			rc.Flush()
+			// the write deadline has already expired, so the write fails without sending anything
+			rc.SetWriteDeadline(time.Now().Add(-time.Second))
+			_, err := w.Write(make([]byte, 2*maxSmallResponseSize))
+			writeErr <- err
+			rc.SetWriteDeadline(time.Time{})
+		}),
+	}
+	go s.ServeQUICConn(serverConn)
+	defer s.Close()
+
+	select {
+	case err := <-writeErr:
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
 	}

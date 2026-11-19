@@ -3,6 +3,7 @@ package http3
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/textproto"
@@ -179,6 +180,17 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 	n, err := w.doWrite(p)
 	w.numWritten += int64(n)
 	return n, err
+}
+
+var _ io.ReaderFrom = &responseWriter{}
+
+// ReadFrom copies the response body from src through Write, in chunks of up to 128 KiB,
+// so that io.Copy and http.ServeContent write large DATA frames.
+// It never waits for src to fill a chunk.
+// If src is longer than a declared Content-Length, the chunk that crosses it is not sent
+// and ReadFrom returns http.ErrContentLength.
+func (w *responseWriter) ReadFrom(src io.Reader) (int64, error) {
+	return copyChunks(w, src)
 }
 
 func (w *responseWriter) doWrite(p []byte) (int, error) {
@@ -388,6 +400,13 @@ func (w *responseWriter) SetReadDeadline(deadline time.Time) error {
 
 func (w *responseWriter) SetWriteDeadline(deadline time.Time) error {
 	return w.str.SetWriteDeadline(deadline)
+}
+
+// EnableFullDuplex implements the method that [http.ResponseController] looks for.
+// An HTTP/3 handler can always read the request body while it writes the response,
+// so there is nothing to enable.
+func (w *responseWriter) EnableFullDuplex() error {
+	return nil
 }
 
 // copied from http2/http2.go

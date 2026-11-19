@@ -2155,6 +2155,7 @@ func (c *Conn) queuePacket(p receivedPacket, source *pathReceiver) {
 	if !c.receivedPackets.Push(p, source) {
 		// A cleared queue belongs to a closed connection: its packets are no overload, and its qlog recorder is closed.
 		if !c.receivedPackets.Cleared() {
+			recordReceiveQueueDrop()
 			switch {
 			case c.qlogger == nil:
 			case p.subscribed:
@@ -3248,7 +3249,7 @@ func (c *Conn) newFlowController(id protocol.StreamID) *streamFlowController {
 			initialSendWindow = p.InitialMaxStreamDataBidiLocal
 		}
 	}
-	return newStreamFlowController(
+	fc := newStreamFlowController(
 		id,
 		c.connFlowController,
 		protocol.ByteCount(c.config.InitialStreamReceiveWindow),
@@ -3257,6 +3258,8 @@ func (c *Conn) newFlowController(id protocol.StreamID) *streamFlowController {
 		c.rttStats,
 		c.logger,
 	)
+	fc.scaledStreamGapLimit = c.config.ScaledStreamGapLimit
+	return fc
 }
 
 // scheduleSending signals that we have data for sending
