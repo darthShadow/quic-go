@@ -1378,6 +1378,7 @@ func TestSentPacketHandlerCongestion(t *testing.T) {
 	gomock.InOrder(
 		cong.EXPECT().MaybeExitSlowStart(),
 		cong.EXPECT().OnCongestionEvent(pns[0]),
+		cong.EXPECT().OnAckReceived(ackTime),
 		cong.EXPECT().OnPacketAcked(pns[2], protocol.ByteCount(5000)),
 		cong.EXPECT().OnPacketAcked(pns[3], protocol.ByteCount(5000)),
 	)
@@ -1516,6 +1517,7 @@ func TestSentPacketHandlerECN(t *testing.T) {
 	cong := mocks.NewMockSendAlgorithm(mockCtrl)
 	cong.EXPECT().GetCongestionWindow().AnyTimes()
 	cong.EXPECT().OnPacketSent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+	cong.EXPECT().OnAckReceived(gomock.Any()).AnyTimes()
 	cong.EXPECT().OnPacketAcked(gomock.Any(), gomock.Any()).AnyTimes()
 	cong.EXPECT().MaybeExitSlowStart().AnyTimes()
 	ecnHandler := NewMockECNHandler(mockCtrl)
