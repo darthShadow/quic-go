@@ -4,12 +4,16 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go/internal/monotime"
+	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/testdata"
+	"github.com/quic-go/quic-go/internal/utils"
 
 	"github.com/stretchr/testify/require"
 )
@@ -111,10 +115,12 @@ func TestConnectionStatsDeliveryRate(t *testing.T) {
 }
 
 // TestConnectionStatsConcurrentRead reads ConnectionStats from another goroutine while a
-// BBRv3 transfer updates the estimate. Under -race it fails on an unsynchronized read.
+// BBRv3 transfer updates the estimate and Path MTU discovery probes the path. Under -race
+// it fails on an unsynchronized read, such as one of the discoverer's state.
 // Every read must show the rate fields of one estimate: DeliveryRate is zero exactly when
 // DeliveryRateTime is, and a set time is never before the test started. The time may go
-// back, so reads are not compared with each other.
+// back, so reads are not compared with each other. Every read must also show a valid MTU,
+// never zero.
 func TestConnectionStatsConcurrentRead(t *testing.T) {
 	begin := time.Now()
 	server, finish := startStatsTransfer(t, CongestionControlBBRv3, 8<<20)
@@ -123,10 +129,16 @@ func TestConnectionStatsConcurrentRead(t *testing.T) {
 	seen := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
+	var maxMTU uint16
 	go func() {
 		defer wg.Done()
 		for !stop.Load() {
 			stats := server.ConnectionStats()
+			if stats.MTU < uint16(protocol.MinInitialPacketSize) || stats.MTU > protocol.MaxPacketBufferSize {
+				t.Errorf("MTU = %d, want between %d and %d", stats.MTU, protocol.MinInitialPacketSize, protocol.MaxPacketBufferSize)
+				return
+			}
+			maxMTU = max(maxMTU, stats.MTU)
 			if (stats.DeliveryRate == 0) != stats.DeliveryRateTime.IsZero() {
 				t.Errorf("torn read: DeliveryRate = %d with DeliveryRateTime = %v", stats.DeliveryRate, stats.DeliveryRateTime)
 				return
@@ -149,4 +161,118 @@ func TestConnectionStatsConcurrentRead(t *testing.T) {
 	}
 	stop.Store(true)
 	wg.Wait()
+	t.Logf("the reader saw the MTU rise to %d", maxMTU)
+}
+
+// TestConnectionStatsMTU checks that ConnectionStats.MTU starts at the initial packet
+// size, rises as probes are acknowledged, and falls back after a black-hole recovery.
+func TestConnectionStatsMTU(t *testing.T) {
+	t.Run("mirror follows the discoverer", func(t *testing.T) {
+		// The discoverer's own steps, one at a time, with no network: the mirror is the
+		// only way ConnectionStats sees the discoverer.
+		rtt := utils.NewRTTStats()
+		var mirror atomic.Uint32
+		d := newMTUDiscoverer(rtt, 1280, 1452, nil)
+		d.mirrorTo(&mirror)
+		if got := mirror.Load(); got != 1280 {
+			t.Fatalf("mirror after mirrorTo = %d, want the start size 1280", got)
+		}
+		now := monotime.Now()
+		ping, size := d.GetPing(now)
+		ping.Handler.OnLost(ping.Frame)
+		if got := mirror.Load(); got != 1280 {
+			t.Fatalf("mirror after a lost %d byte probe = %d, want 1280", size, got)
+		}
+		ping, size = d.GetPing(now)
+		ping.Handler.OnAcked(ping.Frame)
+		if got := mirror.Load(); got != uint32(size) || size <= 1280 {
+			t.Fatalf("mirror after an acked %d byte probe = %d, want %d", size, got, size)
+		}
+		stale, _ := d.GetPing(now)
+		d.Reset(1200, 1452)
+		if got := mirror.Load(); got != 1200 {
+			t.Fatalf("mirror after Reset = %d, want 1200", got)
+		}
+		stale.Handler.OnAcked(stale.Frame)
+		if got := mirror.Load(); got != 1200 {
+			t.Fatalf("mirror after an ack for a probe sent before Reset = %d, want 1200", got)
+		}
+	})
+
+	t.Run("reads the mirror, not the discoverer", func(t *testing.T) {
+		// The discoverer belongs to the run loop. Give the two different values, so a
+		// read of the discoverer shows up whatever the scheduling.
+		c := &Conn{
+			rttStats:      utils.NewRTTStats(),
+			mtuDiscoverer: newMTUDiscoverer(utils.NewRTTStats(), 1450, 1452, nil),
+		}
+		c.connStats.MTU.Store(1300)
+		if got := c.ConnectionStats().MTU; got != 1300 {
+			t.Errorf("MTU = %d with the mirror at 1300 and the discoverer at 1450, want 1300: ConnectionStats read the discoverer", got)
+		}
+	})
+
+	t.Run("starts at the initial packet size", func(t *testing.T) {
+		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pc.Close()
+		waitForShutdownAtCleanup(t)
+		// With discovery off, nothing but the starting size can set the MTU.
+		server, _ := benchMTUConnectWithConfig(t, &benchMTUPath{PacketConn: pc},
+			&Config{MaxIdleTimeout: 2 * time.Second, InitialPacketSize: 1300, DisablePathMTUDiscovery: true})
+		if got := server.ConnectionStats().MTU; got != 1300 {
+			t.Errorf("MTU = %d, want the configured initial packet size 1300", got)
+		}
+	})
+
+	t.Run("rises on discovery and drops on black-hole recovery", func(t *testing.T) {
+		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pc.Close()
+		waitForShutdownAtCleanup(t)
+		path := &benchMTUPath{PacketConn: pc, detect: true}
+		var trace benchMTUTrace
+		server, client := benchMTUPair(t, path, &trace)
+		// The trace sees a size after the mirror took it, so the mirror is at least as large.
+		traced := trace.size.Load()
+		if got := server.ConnectionStats().MTU; got <= 1400 || int64(got) < traced {
+			t.Fatalf("MTU = %d after discovery, want above 1400 and at least the traced %d", got, traced)
+		}
+
+		// From here the path carries no packet above 1252 bytes and reports EMSGSIZE.
+		path.emsgsize.Store(true)
+		path.limit.Store(1252)
+		stream, err := server.OpenUniStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent := make(chan error, 1)
+		go func() {
+			_, err := stream.Write(make([]byte, 1<<20))
+			if err == nil {
+				err = stream.Close()
+			}
+			sent <- err
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		receive, err := client.AcceptUniStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, receive); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-sent; err != nil {
+			t.Fatal(err)
+		}
+		// Only an acknowledged probe raises the MTU, and none above 1252 gets through.
+		if got := server.ConnectionStats().MTU; got < 1200 || got > 1252 {
+			t.Errorf("MTU = %d after the path shrank to 1252, want 1200 to 1252", got)
+		}
+	})
 }

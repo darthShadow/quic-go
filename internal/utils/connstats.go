@@ -26,6 +26,9 @@ type ConnectionStats struct {
 	// for a sender that has none. It is nil again after a path migration, until the new
 	// path's sender has its first estimate.
 	DeliveryRate atomic.Pointer[DeliveryRateSnapshot]
+	// MTU mirrors the path MTU discoverer's current size for readers outside the
+	// connection's run loop, which must not touch the discoverer itself.
+	MTU atomic.Uint32
 
 	BytesSent       atomic.Uint64
 	PacketsSent     atomic.Uint64

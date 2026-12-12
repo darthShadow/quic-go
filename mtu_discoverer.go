@@ -1,6 +1,8 @@
 package quic
 
 import (
+	"sync/atomic"
+
 	"github.com/quic-go/quic-go/internal/ackhandler"
 	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
@@ -90,11 +92,15 @@ type mtuFinder struct {
 	lastProbeWasLost bool
 
 	// The generation is used to ignore ACKs / losses for probe packets sent before a reset.
-	// Resets happen when the connection is migrated to a new path.
-	// We're therefore not concerned about overflows of this counter.
-	generation uint8
+	// Resets happen on path migration and black-hole recovery.
+	generation uint64
 
 	qlogger qlogwriter.Recorder
+
+	// mirror, if set, holds min for readers on other goroutines. The finder is owned by
+	// the connection's run loop, so those readers must never read min directly.
+	// Every write to min is followed by a publish.
+	mirror *atomic.Uint32
 }
 
 func newMTUDiscoverer(
@@ -113,12 +119,26 @@ func newMTUDiscoverer(
 
 func (f *mtuFinder) init(start, max protocol.ByteCount) {
 	f.min = start
+	f.publish()
 	for i := range f.lost {
 		if i == 0 {
 			f.lost[i] = max
 			continue
 		}
 		f.lost[i] = protocol.InvalidByteCount
+	}
+}
+
+// mirrorTo makes m follow the current size from now on, and sets it to the current size.
+// It must run on the goroutine that owns the finder, before any other goroutine reads m.
+func (f *mtuFinder) mirrorTo(m *atomic.Uint32) {
+	f.mirror = m
+	f.publish()
+}
+
+func (f *mtuFinder) publish() {
+	if f.mirror != nil {
+		f.mirror.Store(uint32(f.min))
 	}
 }
 
@@ -178,7 +198,7 @@ func (f *mtuFinder) Reset(start, max protocol.ByteCount) {
 
 type mtuFinderAckHandler struct {
 	*mtuFinder
-	generation uint8
+	generation uint64
 }
 
 var _ ackhandler.FrameHandler = &mtuFinderAckHandler{}
@@ -194,6 +214,7 @@ func (h *mtuFinderAckHandler) OnAcked(wire.Frame) {
 	}
 	h.inFlight = protocol.InvalidByteCount
 	h.min = size
+	h.publish()
 	h.lastProbeWasLost = false
 	// remove all values smaller than size from the lost array
 	var j int
