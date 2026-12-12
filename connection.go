@@ -157,9 +157,11 @@ type Conn struct {
 	largestRcvdAppData  protocol.PacketNumber
 	pathManagerOutgoing atomic.Pointer[pathManagerOutgoing]
 
-	streamsMap      *streamsMap
-	connIDManager   *connIDManager
-	connIDGenerator *connIDGenerator
+	streamsMap        *streamsMap
+	appLimitedPending bool
+	appLimitedWrites  uint64
+	connIDManager     *connIDManager
+	connIDGenerator   *connIDGenerator
 
 	rttStats  *utils.RTTStats
 	connStats utils.ConnectionStats
@@ -226,6 +228,8 @@ type Conn struct {
 	peerParams atomic.Pointer[wire.TransportParameters]
 
 	timer *time.Timer
+	// timerState records the deadline the run loop last armed the timer for.
+	timerState timerState
 	// keepAlivePingSent stores whether a keep alive PING is in flight.
 	// It is reset as soon as we receive a packet from the peer.
 	keepAlivePingSent bool
@@ -330,6 +334,7 @@ var newConnection = func(
 		s.perspective,
 		s.qlogger,
 		s.logger,
+		s.config.congestionConfig(),
 	)
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
 	statelessResetToken := statelessResetter.GetStatelessResetToken(srcConnID)
@@ -467,6 +472,7 @@ var newClientConnection = func(
 		s.perspective,
 		s.qlogger,
 		s.logger,
+		s.config.congestionConfig(),
 	)
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
 	params := &wire.TransportParameters{
@@ -563,6 +569,9 @@ func (c *Conn) preSetup(r *pathReceiver) {
 	c.creationTime = now
 
 	c.receivedPacketHandler = *ackhandler.NewReceivedPacketHandler(c.logger)
+	if c.config.ACKDecimation {
+		c.receivedPacketHandler.EnableACKDecimation(c.rttStats)
+	}
 
 	c.datagramQueue = newDatagramQueue(c.scheduleSending, c.logger, c.qlogger)
 	c.connState.Version = c.version
@@ -658,6 +667,7 @@ runLoop:
 			case <-c.closeChan:
 				break runLoop
 			case <-c.timer.C:
+				c.timerState.fired()
 			case <-c.sendingScheduled:
 			case <-sendQueueAvailable:
 			case <-c.notifyReceivedPacket:
@@ -803,6 +813,22 @@ type ConnectionStats struct {
 	// packet overhead, excluding UDP and IP headers.
 	CongestionWindow uint64
 
+	// DeliveryRate is the BBRv3 sender's bandwidth estimate for the active network
+	// path, in bytes per second. It is zero for the default sender, before the
+	// first estimate, and after a path migration until the new path has its first
+	// estimate. DeliveryRate, DeliveryRateAppLimited and DeliveryRateTime are read
+	// together from one snapshot.
+	DeliveryRate uint64
+	// DeliveryRateAppLimited reports that the delivery sample behind DeliveryRate was
+	// taken while the sender was not filling the path, so the path may carry more. A
+	// flight that drains after a saturated transfer does not set it.
+	DeliveryRateAppLimited bool
+	// DeliveryRateTime is the time of the last delivery: the ACK that most recently
+	// delivered data. It does not move when the connection sends after an idle period.
+	// It carries a monotonic clock reading and is the zero time when DeliveryRate has
+	// no estimate.
+	DeliveryRateTime time.Time
+
 	// BytesSent is the number of bytes sent on the underlying connection,
 	// including retransmissions. Does not include UDP or any other outer
 	// framing.
@@ -831,7 +857,7 @@ type ConnectionStats struct {
 // ConnectionStats returns statistics about the connection.
 // It can be called concurrently with other connection operations.
 func (c *Conn) ConnectionStats() ConnectionStats {
-	return ConnectionStats{
+	stats := ConnectionStats{
 		MinRTT:        c.rttStats.MinRTT(),
 		LatestRTT:     c.rttStats.LatestRTT(),
 		SmoothedRTT:   c.rttStats.SmoothedRTT(),
@@ -846,6 +872,13 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 		BytesLost:       uint64(c.connStats.BytesLost.Load()),
 		PacketsLost:     uint64(c.connStats.PacketsLost.Load()),
 	}
+	// One load, so the three rate fields always describe the same estimate.
+	if rate := c.connStats.DeliveryRate.Load(); rate != nil {
+		stats.DeliveryRate = rate.Rate
+		stats.DeliveryRateAppLimited = rate.AppLimited
+		stats.DeliveryRateTime = rate.SampledAt.ToTime()
+	}
+	return stats
 }
 
 // Time when the connection should time out
@@ -887,7 +920,7 @@ func (c *Conn) maybeResetTimer() {
 	// If the connection is hard-blocked, we can't even send acknowledgments,
 	// nor can we send PTO probe packets.
 	if c.blocked == blockModeHardBlocked {
-		c.timer.Reset(monotime.Until(deadline))
+		c.resetTimer(deadline)
 		return
 	}
 
@@ -898,14 +931,21 @@ func (c *Conn) maybeResetTimer() {
 		deadline = t
 	}
 	if c.blocked == blockModeCongestionLimited {
-		c.timer.Reset(monotime.Until(deadline))
+		c.resetTimer(deadline)
 		return
 	}
 
 	if !c.pacingDeadline.IsZero() && c.pacingDeadline.Before(deadline) {
 		deadline = c.pacingDeadline
 	}
-	c.timer.Reset(monotime.Until(deadline))
+	c.resetTimer(deadline)
+}
+
+// resetTimer arms the timer for the deadline. It leaves a timer alone that is already armed for that deadline.
+func (c *Conn) resetTimer(deadline monotime.Time) {
+	if c.timerState.needsReset(deadline) {
+		c.timer.Reset(monotime.Until(deadline))
+	}
 }
 
 func (c *Conn) idleTimeoutStartTime() monotime.Time {
@@ -2573,7 +2613,20 @@ func (c *Conn) triggerSending(now monotime.Time) error {
 	sendMode := c.sentPacketHandler.SendMode(now)
 	switch sendMode {
 	case ackhandler.SendAny:
-		return c.sendPackets(now)
+		previousEmpty := c.appLimitedPending
+		c.appLimitedPending = false
+		if err := c.sendPackets(now); err != nil {
+			c.appLimitedPending = false
+			return err
+		}
+		if c.appLimitedPending {
+			writes := c.streamsMap.writesStarted.Load()
+			if previousEmpty && writes == c.appLimitedWrites {
+				c.sentPacketHandler.OnAppLimited()
+			}
+			c.appLimitedWrites = writes
+		}
+		return nil
 	case ackhandler.SendNone:
 		c.blocked = blockModeHardBlocked
 		return nil
@@ -2605,6 +2658,10 @@ func (c *Conn) triggerSending(now monotime.Time) error {
 	default:
 		return fmt.Errorf("BUG: invalid send mode %d", sendMode)
 	}
+}
+
+func (c *Conn) recordEmptySend() {
+	c.appLimitedPending = c.connFlowController.SendWindowSize() > 0 && c.streamsMap.isAppLimited()
 }
 
 func (c *Conn) sendPackets(now monotime.Time) error {
@@ -2652,8 +2709,12 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 	}
 	if !c.handshakeConfirmed {
 		packet, err := c.packer.PackCoalescedPacket(false, c.maxPacketSize(), now, c.version)
-		if err != nil || packet == nil {
+		if err != nil {
 			return err
+		}
+		if packet == nil {
+			c.recordEmptySend()
+			return nil
 		}
 		if !c.sentFirstPacket && c.perspective == protocol.PerspectiveClient && c.qlogger != nil {
 			c.qlogger.RecordEvent(qlog.ConnectionStateUpdated{State: qlog.ConnectionStateAttempted})
@@ -2684,6 +2745,7 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 		ecn := c.sentPacketHandler.ECNMode(true)
 		if _, err := c.appendOneShortHeaderPacket(buf, c.maxPacketSize(), ecn, now); err != nil {
 			if err == errNothingToPack {
+				c.recordEmptySend()
 				buf.Release()
 				return nil
 			}
@@ -2725,6 +2787,7 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 			if err != errNothingToPack {
 				return err
 			}
+			c.recordEmptySend()
 			if buf.Len() == 0 {
 				buf.Release()
 				return nil
