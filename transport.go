@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/udp"
 	"github.com/quic-go/quic-go/internal/utils"
@@ -47,6 +48,19 @@ type closePacket struct {
 	payload []byte
 	addr    net.Addr
 	info    udp.PacketInfo
+}
+
+// A packetSubscriber is a [net.PacketConn] that hands received datagrams to the
+// [Transport] on its own receive goroutines, so no goroutine of the Transport
+// reads from it. A Transport whose Conn implements it uses the subscription
+// instead of its listen loop. It is not exported: only the packet adapter of the
+// application opts in.
+type packetSubscriber interface {
+	// SubscribePackets calls deliver for each admitted datagram; deliver copies
+	// data before returning. onErr must not block and must not call back into
+	// the subscriber. unsubscribe stops new calls and waits for running ones;
+	// it must not be called from inside deliver or onErr.
+	SubscribePackets(deliver func(data []byte, addr net.Addr), onErr func(error)) (unsubscribe func(), ok bool)
 }
 
 // OOBCapablePacketConn is a connection that allows the reading of ECN bits from the IP header.
@@ -165,7 +179,7 @@ type Transport struct {
 	closeQueue          chan closePacket
 	statelessResetQueue chan receivedPacket
 
-	listening   chan struct{} // is closed when listen returns
+	listening   chan struct{} // is closed when listen returns, or when the subscription watcher returns
 	closeErr    error
 	createdConn bool
 	// Created by one of the package-level Listen or Dial functions,
@@ -174,6 +188,12 @@ type Transport struct {
 	// Set when the server of a single-use transport is closed.
 	// The transport is closed once its last connection is gone.
 	serverClosed bool
+
+	// Set in init, only when Conn is a packetSubscriber that accepted the subscription.
+	// subErr has one slot, and the subscription's onErr only ever sends into it without blocking.
+	// subStop is closed when the transport stops: as the last act of close, and in maybeStopListening.
+	subErr  chan error
+	subStop chan struct{}
 
 	readingNonQUICPackets atomic.Bool
 	nonQUICPackets        chan receivedPacket
@@ -424,6 +444,12 @@ func (t *Transport) init(allowZeroLengthConnIDs bool) error {
 		}
 		t.statelessResetter = newStatelessResetter(t.StatelessResetKey)
 
+		go t.runSendQueue()
+		// The subscription starts after every field above is set, because its
+		// datagrams reach them from the receive goroutines at once.
+		if t.subscribe() {
+			return
+		}
 		go func() {
 			defer close(t.listening)
 			t.listen(conn)
@@ -432,9 +458,27 @@ func (t *Transport) init(allowZeroLengthConnIDs bool) error {
 				conn.Close()
 			}
 		}()
-		go t.runSendQueue()
 	})
 	return t.initErr
+}
+
+// subscribe attaches the transport to t.Conn when t.Conn is a packetSubscriber that accepts it,
+// and reports whether it did. It is called from init, which can run under t.mutex, and it never
+// waits on close: a read error stored before the attach only queues, and the watcher handles it.
+func (t *Transport) subscribe() bool {
+	sub, ok := t.Conn.(packetSubscriber)
+	if !ok {
+		return false
+	}
+	t.subErr = make(chan error, 1)
+	t.subStop = make(chan struct{})
+	unsubscribe, ok := sub.SubscribePackets(t.deliverPacket, t.queueSubscriptionError)
+	if !ok {
+		t.subErr, t.subStop = nil, nil
+		return false
+	}
+	go t.watchSubscription(unsubscribe)
+	return true
 }
 
 // WriteTo sends a packet on the underlying connection.
@@ -474,7 +518,7 @@ func (t *Transport) Close() error {
 		if err := t.Conn.Close(); err != nil {
 			return err
 		}
-	} else if t.conn != nil {
+	} else if t.conn != nil && t.subStop == nil {
 		t.conn.SetReadDeadline(time.Now())
 		defer func() { t.conn.SetReadDeadline(time.Time{}) }()
 	}
@@ -524,6 +568,55 @@ func (t *Transport) close(e error) {
 	t.mutex.Unlock() // closing connections requires releasing transport mutex
 	wg.Wait()
 
+	if t.subStop != nil {
+		// With a subscription, the watcher closes the tracer, because the tracer
+		// must not close while a deliver call can still record: it first unsubscribes.
+		close(t.subStop)
+		return
+	}
+	if t.Tracer != nil {
+		t.Tracer.Close()
+	}
+}
+
+// deliverPacket is the subscription's deliver callback. It copies data into a pooled buffer,
+// as the listen loop's read does, because the caller reuses data as soon as deliverPacket returns.
+// A datagram longer than a packet buffer is cut, and fails decryption, as a read into the buffer does.
+func (t *Transport) deliverPacket(data []byte, addr net.Addr) {
+	buf := udp.GetPacketBuffer()
+	buf.Data = buf.Data[:protocol.MaxPacketBufferSize]
+	n := copy(buf.Data, data)
+	buf.Data = buf.Data[:n]
+	t.handlePacket(receivedPacket{
+		buffer:     buf,
+		remoteAddr: addr,
+		rcvTime:    monotime.Now(),
+		data:       buf.Data,
+	})
+}
+
+// queueSubscriptionError is the subscription's onErr callback. It only queues the error:
+// onErr can run while init holds t.mutex, and close takes it.
+func (t *Transport) queueSubscriptionError(err error) {
+	select {
+	case t.subErr <- err:
+	default:
+	}
+}
+
+// watchSubscription runs until the transport stops. A read error closes the transport first.
+// Its close returns at once when another close or maybeStopListening owns the shutdown, so it
+// waits for subStop, which that shutdown closes last. Then unsubscribe drains the running
+// deliver calls, and only then the tracer closes, since the tracer must not record after Close.
+func (t *Transport) watchSubscription(unsubscribe func()) {
+	defer close(t.listening)
+	select {
+	case err := <-t.subErr:
+		t.close(err)
+		<-t.subStop
+	case <-t.subStop:
+	}
+	unsubscribe()
 	if t.Tracer != nil {
 		t.Tracer.Close()
 	}
@@ -570,6 +663,10 @@ func (t *Transport) maybeStopListening() {
 		return
 	}
 	t.closeErr = ErrServerClosed
+	if t.subStop != nil {
+		close(t.subStop)
+		return
+	}
 	t.conn.SetReadDeadline(time.Now())
 }
 

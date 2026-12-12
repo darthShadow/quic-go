@@ -1006,9 +1006,12 @@ func TestConnectionMaxUnprocessedPackets(t *testing.T) {
 
 		for range protocol.MaxConnUnprocessedPackets {
 			// nothing here should block
-			tc.conn.handlePacket(receivedPacket{data: []byte("foobar")})
+			tc.conn.handlePacket(receivedPacket{data: []byte("foobar"), buffer: udp.GetPacketBuffer()})
 		}
-		tc.conn.handlePacket(receivedPacket{data: []byte("foobar")})
+		// the dropped packet's buffer is put back: Decrement, then MaybeRelease, which reaches the pool's size check
+		require.PanicsWithValue(t, panicsOnPutBack, func() {
+			tc.conn.handlePacket(receivedPacket{data: []byte("foobar"), buffer: newUnpooledBuffer()})
+		}, "the dropped packet's buffer was not put back")
 
 		synctest.Wait()
 

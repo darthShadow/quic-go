@@ -3,7 +3,9 @@ package quic
 import (
 	"crypto/rand"
 	"net"
+	"reflect"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go/internal/ackhandler"
@@ -203,5 +205,44 @@ func addrsEqual(addr1, addr2 net.Addr) bool {
 	if ok1 && ok2 {
 		return a1.IP.Equal(a2.IP) && a1.Port == a2.Port
 	}
+	// An address type made of plain values (a node key, say) compares with ==.
+	// This avoids formatting both addresses for every packet.
+	if t := reflect.TypeOf(addr1); t == reflect.TypeOf(addr2) && isPlainValueType(t) {
+		return addr1 == addr2
+	}
 	return addr1.String() == addr2.String()
+}
+
+var plainValueTypes sync.Map // reflect.Type -> bool
+
+// isPlainValueType reports whether == on values of type t compares their contents
+// and cannot panic: t holds no pointer, interface, slice, map, channel or function,
+// so a pointer's identity never stands in for the address it points to.
+func isPlainValueType(t reflect.Type) bool {
+	if v, ok := plainValueTypes.Load(t); ok {
+		return v.(bool)
+	}
+	plain := plainValue(t)
+	plainValueTypes.Store(t, plain)
+	return plain
+}
+
+func plainValue(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128, reflect.String:
+		return true
+	case reflect.Array:
+		return plainValue(t.Elem())
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if !plainValue(t.Field(i).Type) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
