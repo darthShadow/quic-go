@@ -112,9 +112,10 @@ type sentPacketHandler struct {
 
 	bytesInFlight protocol.ByteCount
 
-	congestion congestion.SendAlgorithm
-	rttStats   *utils.RTTStats
-	connStats  *utils.ConnectionStats
+	congestionConfig congestion.SenderConfig
+	congestion       congestion.SendAlgorithm
+	rttStats         *utils.RTTStats
+	connStats        *utils.ConnectionStats
 
 	// The number of times a PTO has been sent without receiving an ack.
 	ptoCount uint32
@@ -140,6 +141,7 @@ var _ SentPacketHandler = &sentPacketHandler{}
 
 // clientAddressValidated indicates whether the address was validated beforehand by an address validation token.
 // If the address was validated, the amplification limit doesn't apply. It has no effect for a client.
+// Optional congestion configuration also applies after path migration.
 func NewSentPacketHandler(
 	initialPN protocol.PacketNumber,
 	initialMaxDatagramSize protocol.ByteCount,
@@ -151,8 +153,12 @@ func NewSentPacketHandler(
 	pers protocol.Perspective,
 	qlogger qlogwriter.Recorder,
 	logger utils.Logger,
+	configs ...congestion.SenderConfig,
 ) SentPacketHandler {
-	congestion := congestion.NewRenoSender(rttStats, initialMaxDatagramSize, qlogger)
+	var config congestion.SenderConfig
+	if len(configs) > 0 {
+		config = configs[0]
+	}
 
 	h := &sentPacketHandler{
 		peerCompletedAddressValidation: pers == protocol.PerspectiveServer,
@@ -171,17 +177,18 @@ func NewSentPacketHandler(
 		lostPackets:        *newLostPacketTracker(),
 		rttStats:           rttStats,
 		connStats:          connStats,
-		congestion:         congestion,
+		congestionConfig:   config,
 		ignorePacketsBelow: ignorePacketsBelow,
 		perspective:        pers,
 		qlogger:            qlogger,
 		logger:             logger,
 	}
-	if enableECN {
+	if enableECN && !config.BBRv3 {
 		h.enableECN = true
 		h.ecnTracker = newECNTracker(logger, qlogger)
 	}
-	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
+	h.congestion = congestion.NewSender(congestion.DefaultClock{}, rttStats, initialMaxDatagramSize, qlogger, config, h.currentBytesInFlight)
+	h.publishCongestionStats()
 	h.qlogRecoveryParametersSet(true)
 	return h
 }
@@ -202,6 +209,34 @@ func (h *sentPacketHandler) qlogRecoveryParametersSet(initial bool) {
 	}
 	h.qlogger.RecordEvent(ev)
 }
+
+// publishCongestionStats mirrors the sender's congestion window, and its delivery rate
+// estimate when it has one, into the connection stats other goroutines read. The estimate
+// is published as one immutable snapshot, and only when it differs from the last one, so
+// ACKs that leave the estimate and its sample as they are allocate nothing.
+// A sender that has no estimate, such as the fresh one after a path migration, clears the
+// snapshot, so the stats never show the previous path's estimate.
+func (h *sentPacketHandler) publishCongestionStats() {
+	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
+	reporter, ok := h.congestion.(congestion.DeliveryRateReporter)
+	if !ok {
+		return
+	}
+	rate, appLimited, sampledAt, ok := reporter.DeliveryRateEstimate()
+	if !ok {
+		if h.connStats.DeliveryRate.Load() != nil {
+			h.connStats.DeliveryRate.Store(nil)
+		}
+		return
+	}
+	if cur := h.connStats.DeliveryRate.Load(); cur != nil && cur.Rate == rate && cur.AppLimited == appLimited && cur.SampledAt == sampledAt {
+		return
+	}
+	h.connStats.DeliveryRate.Store(&utils.DeliveryRateSnapshot{Rate: rate, AppLimited: appLimited, SampledAt: sampledAt})
+}
+
+// currentBytesInFlight lets a congestion sender read the bytes in flight without a parameter on every call.
+func (h *sentPacketHandler) currentBytesInFlight() protocol.ByteCount { return h.bytesInFlight }
 
 func (h *sentPacketHandler) removeFromBytesInFlight(p *packet) {
 	if p.includedInBytesInFlight {
@@ -421,7 +456,7 @@ func (h *sentPacketHandler) getPacketNumberSpace(space protocol.PacketNumberSpac
 
 func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.EncryptionLevel, rcvTime monotime.Time) (bool /* contained 1-RTT packet */, error) {
 	acked1RTTPacket, err := h.receivedAck(ack, encLevel, rcvTime)
-	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
+	h.publishCongestionStats()
 	return acked1RTTPacket, err
 }
 
@@ -515,6 +550,7 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 		return false, nil
 	}
 
+	h.congestion.OnAckReceived(rcvTime)
 	var acked1RTTPacket bool
 	for _, p := range ackedPackets {
 		if p.includedInBytesInFlight {
@@ -1021,7 +1057,7 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 		}
 		// Early retransmit or time loss detection
 		h.detectLostPackets(now, encLevel)
-		h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
+		h.publishCongestionStats()
 		return nil
 	}
 
@@ -1115,6 +1151,10 @@ func (h *sentPacketHandler) PopPacketNumber(space protocol.PacketNumberSpace) pr
 	return pn
 }
 
+func (h *sentPacketHandler) OnAppLimited() {
+	h.congestion.OnAppLimited(h.bytesInFlight)
+}
+
 func (h *sentPacketHandler) SendMode(now monotime.Time) SendMode {
 	numTrackedPackets := h.hist.Len()
 
@@ -1160,7 +1200,7 @@ func (h *sentPacketHandler) TimeUntilSend() monotime.Time {
 
 func (h *sentPacketHandler) SetMaxDatagramSize(s protocol.ByteCount) {
 	h.congestion.SetMaxDatagramSize(s)
-	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
+	h.publishCongestionStats()
 }
 
 func (h *sentPacketHandler) isAmplificationLimited() bool {
@@ -1272,8 +1312,8 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	for pn := range h.hist.PathProbes() {
 		h.hist.RemovePathProbe(pn)
 	}
-	h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.qlogger)
-	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
+	h.congestion = congestion.NewSender(congestion.DefaultClock{}, h.rttStats, initialMaxDatagramSize, h.qlogger, h.congestionConfig, h.currentBytesInFlight)
+	h.publishCongestionStats()
 	if h.ecnTracker != nil {
 		h.ecnTracker.MigratedPath(oldPathDrainTime)
 	}
