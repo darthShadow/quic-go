@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go/internal/congestion"
 	"github.com/quic-go/quic-go/internal/mocks"
 	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
@@ -1378,6 +1379,7 @@ func TestSentPacketHandlerCongestion(t *testing.T) {
 	gomock.InOrder(
 		cong.EXPECT().MaybeExitSlowStart(),
 		cong.EXPECT().OnCongestionEvent(pns[0]),
+		cong.EXPECT().OnAckReceived(ackTime),
 		cong.EXPECT().OnPacketAcked(pns[2], protocol.ByteCount(5000)),
 		cong.EXPECT().OnPacketAcked(pns[3], protocol.ByteCount(5000)),
 	)
@@ -1516,6 +1518,7 @@ func TestSentPacketHandlerECN(t *testing.T) {
 	cong := mocks.NewMockSendAlgorithm(mockCtrl)
 	cong.EXPECT().GetCongestionWindow().AnyTimes()
 	cong.EXPECT().OnPacketSent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+	cong.EXPECT().OnAckReceived(gomock.Any()).AnyTimes()
 	cong.EXPECT().OnPacketAcked(gomock.Any(), gomock.Any()).AnyTimes()
 	cong.EXPECT().MaybeExitSlowStart().AnyTimes()
 	ecnHandler := NewMockECNHandler(mockCtrl)
@@ -2139,4 +2142,37 @@ func benchmarkSendAndAcknowledge(b *testing.B, ackEvery, inFlight int) {
 			ranges = ranges[:0]
 		}
 	}
+}
+
+// TestSentPacketHandlerMigrationClearsDeliveryRate checks that the connection stats never
+// show the old path's delivery rate after a path migration. The new path's sender has no
+// estimate, so the stats read zero until it has one. Before the migration it checks that
+// steady ACKs publish the old path's estimate without allocating.
+func TestSentPacketHandlerMigrationClearsDeliveryRate(t *testing.T) {
+	h := newConfiguredSentPacketHandler(congestion.SenderConfig{BBRv3: true})
+	// The old path's sender delivers one packet per round trip, with another in flight so
+	// that no sample is app-limited. ACKs that leave its estimate as it is allocate nothing.
+	const rtt = 100 * time.Millisecond
+	h.rttStats.UpdateRTT(rtt, 0)
+	h.bytesInFlight = 2400
+	now := monotime.Now()
+	var pn protocol.PacketNumber
+	deliver := func() {
+		pn++
+		h.congestion.OnPacketSent(now, pn, 1200, true)
+		now = now.Add(rtt)
+		h.congestion.OnAckReceived(now)
+		h.congestion.OnPacketAcked(pn, h.bytesInFlight)
+		h.publishCongestionStats()
+	}
+	for range 10 {
+		deliver()
+	}
+	require.NotNil(t, h.connStats.DeliveryRate.Load(), "the sender published no delivery rate")
+	require.Zero(t, testing.AllocsPerRun(100, deliver), "ACKs that keep the estimate allocate")
+	h.bytesInFlight = 0
+
+	h.MigratedPath(monotime.Now(), 1252)
+
+	require.Nil(t, h.connStats.DeliveryRate.Load(), "the old path's delivery rate is still published after the migration")
 }

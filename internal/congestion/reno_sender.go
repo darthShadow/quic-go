@@ -128,6 +128,10 @@ func (c *renoSender) minCongestionWindow() protocol.ByteCount {
 	return c.maxDatagramSize * minCongestionWindowPackets
 }
 
+func (c *renoSender) OnAppLimited(protocol.ByteCount) {}
+
+func (c *renoSender) OnAckReceived(monotime.Time) {}
+
 func (c *renoSender) OnPacketSent(
 	sentTime monotime.Time,
 	packetNumber protocol.PacketNumber,
