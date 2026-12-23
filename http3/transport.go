@@ -42,6 +42,7 @@ type clientConn interface {
 	RoundTrip(*http.Request) (*http.Response, error)
 	handleUnidirectionalStream(*quic.ReceiveStream)
 	hasActiveStreams() bool
+	closeWhenIdle()
 }
 
 type roundTripperWithCount struct {
@@ -52,6 +53,16 @@ type roundTripperWithCount struct {
 	clientConn clientConn
 
 	useCount atomic.Int64
+	replaced atomic.Bool // set when a retry takes the connection out of the pool
+}
+
+// release ends a request's use of the connection.
+// Once no request uses a replaced connection, none can start a stream on it anymore,
+// so it is closed [replacedConnCloseDelay] after its open streams are done.
+func (r *roundTripperWithCount) release() {
+	if r.useCount.Add(-1) == 0 && r.replaced.Load() {
+		r.clientConn.closeWhenIdle()
+	}
 }
 
 // IsIdle reports whether no request is using the connection.
@@ -62,6 +73,16 @@ func (r *roundTripperWithCount) IsIdle() bool {
 	select {
 	case <-r.dialing:
 		return r.clientConn == nil || !r.clientConn.hasActiveStreams()
+	default:
+		return true
+	}
+}
+
+// Alive reports whether the dial is in progress, or it succeeded and the connection isn't closed.
+func (r *roundTripperWithCount) Alive() bool {
+	select {
+	case <-r.dialing:
+		return r.dialErr == nil && r.conn.Context().Err() == nil
 	default:
 		return true
 	}
@@ -121,7 +142,9 @@ type Transport struct {
 
 	newClientConn func(*quic.Conn) clientConn
 
-	clients   map[string]*roundTripperWithCount
+	clients map[string]*roundTripperWithCount
+	// replaced holds the connections a retry took out of clients, until they end, so that Close reaches them.
+	replaced  map[*roundTripperWithCount]struct{}
 	transport *quic.Transport
 	closed    bool
 }
@@ -227,18 +250,19 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 		}
 	}
 
-	return t.doRoundTripOpt(req, opt, false)
+	return t.doRoundTripOpt(req, opt, nil)
 }
 
-func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetried bool) (*http.Response, error) {
+// If req is a retry, failed is the client the first attempt failed on.
+func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, failed *roundTripperWithCount) (*http.Response, error) {
 	hostname := authorityAddr(hostnameFromURL(req.URL))
 	trace := httptrace.ContextClientTrace(req.Context())
 	traceGetConn(trace, hostname)
-	cl, isReused, err := t.getClient(req.Context(), hostname, opt.OnlyCachedConn)
+	cl, isReused, err := t.getClient(req.Context(), hostname, opt.OnlyCachedConn, failed)
 	if err != nil {
 		return nil, err
 	}
-	defer cl.useCount.Add(-1)
+	defer cl.release()
 
 	select {
 	case <-cl.dialing:
@@ -247,7 +271,6 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 	}
 
 	if cl.dialErr != nil {
-		t.removeClient(hostname)
 		return nil, cl.dialErr
 	}
 	traceGotConn(trace, cl.conn, isReused)
@@ -259,16 +282,20 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 			return nil, err
 		default:
 		}
-		if isRetried {
+		if failed != nil {
 			return nil, err
 		}
 
-		t.removeClient(hostname)
-		req, err = canRetryRequest(err, req)
+		retry, err := canRetryRequest(err, req)
 		if err != nil {
 			return nil, err
 		}
-		return t.doRoundTripOpt(req, opt, true)
+		rsp, err = t.doRoundTripOpt(retry, opt, cl)
+		// RoundTripOpt closes the body of the request it was given, but not one that GetBody made.
+		if err != nil && retry != req && retry.Body != nil {
+			retry.Body.Close()
+		}
+		return rsp, err
 	}
 	return rsp, nil
 }
@@ -308,7 +335,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.RoundTripOpt(req, RoundTripOpt{})
 }
 
-func (t *Transport) getClient(ctx context.Context, hostname string, onlyCached bool) (rtc *roundTripperWithCount, isReused bool, err error) {
+func (t *Transport) getClient(ctx context.Context, hostname string, onlyCached bool, failed *roundTripperWithCount) (rtc *roundTripperWithCount, isReused bool, err error) {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 	if t.closed {
@@ -320,9 +347,14 @@ func (t *Transport) getClient(ctx context.Context, hostname string, onlyCached b
 	}
 
 	cl, ok := t.clients[hostname]
-	if !ok {
+	if !ok || cl == failed || !cl.Alive() {
 		if onlyCached {
 			return nil, false, ErrNoCachedConn
+		}
+		if ok && cl == failed {
+			// The retrying request still uses the failed connection, so release sees this.
+			cl.replaced.Store(true)
+			t.keepReplaced(cl)
 		}
 		// The dial is shared by all requests to this host,
 		// so it must not be canceled when the first request is canceled.
@@ -332,15 +364,23 @@ func (t *Transport) getClient(ctx context.Context, hostname string, onlyCached b
 			cancel:  cancel,
 		}
 		go func() {
-			defer close(cl.dialing)
 			defer cancel()
 			conn, rt, err := t.dial(ctx, hostname)
 			if err != nil {
 				cl.dialErr = err
+				// Close waits for dialing while it holds the mutex, so dialing is closed first.
+				close(cl.dialing)
+				// Every request waiting for this dial might be canceled, so it leaves the pool here.
+				t.mutex.Lock()
+				defer t.mutex.Unlock()
+				if t.clients[hostname] == cl {
+					delete(t.clients, hostname)
+				}
 				return
 			}
 			cl.conn = conn
 			cl.clientConn = rt
+			close(cl.dialing)
 		}()
 		t.clients[hostname] = cl
 	}
@@ -359,6 +399,19 @@ func (t *Transport) getClient(ctx context.Context, hostname string, onlyCached b
 	}
 	cl.useCount.Add(1)
 	return cl, isReused, nil
+}
+
+// keepReplaced holds on to a dialed connection until it ends. t.mutex must be held.
+func (t *Transport) keepReplaced(cl *roundTripperWithCount) {
+	if t.replaced == nil {
+		t.replaced = make(map[*roundTripperWithCount]struct{})
+	}
+	t.replaced[cl] = struct{}{}
+	context.AfterFunc(cl.conn.Context(), func() {
+		t.mutex.Lock()
+		defer t.mutex.Unlock()
+		delete(t.replaced, cl)
+	})
 }
 
 func (t *Transport) dial(ctx context.Context, hostname string) (*quic.Conn, clientConn, error) {
@@ -436,15 +489,6 @@ func (t *Transport) resolveUDPAddr(ctx context.Context, network, addr string) (*
 	return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
 }
 
-func (t *Transport) removeClient(hostname string) {
-	t.mutex.Lock()
-	defer t.mutex.Unlock()
-	if t.clients == nil {
-		return
-	}
-	delete(t.clients, hostname)
-}
-
 // NewClientConn creates a new HTTP/3 client connection on top of a QUIC connection.
 // Most users should use [Transport.RoundTrip] instead of creating a connection directly.
 // Specifically, it is not needed to perform GET, POST, HEAD and CONNECT requests.
@@ -500,6 +544,12 @@ func (t *Transport) Close() error {
 		}
 	}
 	t.clients = nil
+	for cl := range t.replaced {
+		if err := cl.Close(); err != nil {
+			return err
+		}
+	}
+	t.replaced = nil
 	if t.transport != nil {
 		if err := t.transport.Close(); err != nil {
 			return err

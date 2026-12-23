@@ -7,14 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/testutils/simnet"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -255,13 +258,26 @@ func TestTransportConnectionReuse(t *testing.T) {
 	require.Same(t, req1, rsp.Request)
 	require.Equal(t, 1, dialCount)
 
-	// ... which is then used for the second request
+	// ... which a failed request doesn't take out of the pool ...
+	reqFail := httptest.NewRequest(http.MethodGet, "https://quic-go.net/fail.html", nil)
+	cl.EXPECT().RoundTrip(reqFail).Return(nil, &Error{ErrorCode: ErrCodeInternalError})
+	_, err = tr.RoundTrip(reqFail)
+	require.Error(t, err)
+
+	// ... and is then used for the second request ...
 	req2 := httptest.NewRequest(http.MethodGet, "https://quic-go.net/file2.html", nil)
 	cl.EXPECT().RoundTrip(req2).Return(&http.Response{Request: req2}, nil)
 	rsp, err = tr.RoundTrip(req2)
 	require.NoError(t, err)
 	require.Same(t, req2, rsp.Request)
 	require.Equal(t, 1, dialCount)
+
+	// ... until it is closed
+	require.NoError(t, conn.CloseWithError(0, ""))
+	cl.EXPECT().RoundTrip(req2).Return(&http.Response{Request: req2}, nil)
+	_, err = tr.RoundTrip(req2)
+	require.NoError(t, err)
+	require.Equal(t, 2, dialCount)
 }
 
 // Requests reuse the same underlying QUIC connection.
@@ -324,6 +340,101 @@ func TestTransportConnectionRedial(t *testing.T) {
 			assert.AnError,
 		)
 	})
+
+	t.Run("the replaced connection closes after its requests", testTransportReplacedConnectionCloses)
+}
+
+// A connection that a retry replaced stays open while a request uses it, and closes a while after its
+// streams are done. The upload here outlives its response, and its end is still on its way when its stream
+// is done: closing the connection right then would drop it.
+func testTransportReplacedConnectionCloses(t *testing.T) {
+	// The certificates are valid from now on, but the clock of the synctest bubble starts in 2000.
+	clientTLSConf := getTLSClientConfig()
+	start := time.Now()
+	clientTLSConf.Time = func() time.Time { return start }
+
+	synctest.Test(t, func(t *testing.T) {
+		network := &simnet.Simnet{Router: &simnet.PerfectRouter{}}
+		defer network.Close()
+		packetConns := make(chan *simnet.SimConn, 3)
+		for port := 9000; port < 9003; port++ {
+			c := network.NewEndpoint(
+				&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port},
+				simnet.NodeBiDiLinkSettings{Latency: 5 * time.Millisecond},
+			)
+			defer c.Close()
+			packetConns <- c
+		}
+		ln, err := quic.ListenEarly(<-packetConns, getTLSConfig(), nil)
+		require.NoError(t, err)
+		defer ln.Close()
+
+		type upload struct {
+			body []byte
+			err  error
+		}
+		uploaded := make(chan upload, 1)
+		var rejected atomic.Bool
+		s := &Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/upload" {
+				w.(http.Flusher).Flush()
+				str := w.(HTTPStreamer).HTTPStream()
+				str.Close() // the response ends here, the request body is still wanted
+				body, err := io.ReadAll(str)
+				uploaded <- upload{body: body, err: err}
+			} else if !rejected.Swap(true) {
+				w.(HTTPStreamer).HTTPStream().CancelWrite(quic.StreamErrorCode(ErrCodeRequestRejected))
+			}
+		})}
+		defer s.Close()
+		go s.ServeListener(ln)
+
+		dialed := make(chan *quic.Conn, 2)
+		tr := &Transport{Dial: func(ctx context.Context, _ string, _ *tls.Config, conf *quic.Config) (*quic.Conn, error) {
+			conn, err := quic.DialEarly(ctx, <-packetConns, ln.Addr(), clientTLSConf, conf)
+			dialed <- conn
+			return conn, err
+		}}
+		defer tr.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		rsp, err := tr.RoundTrip(httptest.NewRequestWithContext(ctx, http.MethodPost, "https://quic-go.net/upload", pr))
+		require.NoError(t, err)
+		defer rsp.Body.Close()
+		_, err = io.ReadAll(rsp.Body) // the response is over
+		require.NoError(t, err)
+		first := <-dialed
+		// rejected on the first connection, then answered on the second one
+		rsp2, err := tr.RoundTrip(httptest.NewRequestWithContext(ctx, http.MethodGet, "https://quic-go.net/", nil))
+		require.NoError(t, err)
+		require.NoError(t, rsp2.Body.Close())
+
+		// the upload holds the replaced connection open, however long it takes
+		select {
+		case <-first.Context().Done():
+			t.Fatal("the replaced connection closed during the upload")
+		case <-time.After(20 * time.Second):
+		}
+		_, err = io.WriteString(pw, "payload")
+		require.NoError(t, err)
+		require.NoError(t, pw.Close())
+		u := <-uploaded
+		require.NoError(t, u.err, "the server didn't get the end of the upload")
+		require.Equal(t, "payload", string(u.body))
+
+		select {
+		case <-first.Context().Done():
+			require.ErrorIs(t,
+				context.Cause(first.Context()),
+				&quic.ApplicationError{ErrorCode: quic.ApplicationErrorCode(ErrCodeNoError)},
+			)
+		case <-time.After(20 * time.Second):
+			t.Fatal("the replaced connection wasn't closed")
+		}
+	})
 }
 
 func testTransportConnectionRedial(t *testing.T, req *http.Request, roundtripErr error, expectedBody string, expectRedial bool) error {
@@ -342,6 +453,7 @@ func testTransportConnectionRedial(t *testing.T, req *http.Request, roundtripErr
 	var body string
 	cl.EXPECT().RoundTrip(req).Return(nil, roundtripErr)
 	if expectRedial {
+		cl.EXPECT().closeWhenIdle() // the replaced connection
 		cl.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
 			b, err := io.ReadAll(r.Body)
 			if err != nil {
@@ -360,6 +472,42 @@ func testTransportConnectionRedial(t *testing.T, req *http.Request, roundtripErr
 		assert.Equal(t, expectedBody, body)
 	}
 	return err
+}
+
+// A request failing on a connection that was already replaced doesn't remove the new connection.
+func TestTransportRedialKeepsNewerConnection(t *testing.T) {
+	conn, _ := newConnPair(t)
+	mockCtrl := gomock.NewController(t)
+	cl := NewMockClientConn(mockCtrl)
+	var dialCount int
+	tr := &Transport{
+		Dial: func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error) {
+			dialCount++
+			return conn, nil
+		},
+		newClientConn: func(*quic.Conn) clientConn { return cl },
+	}
+
+	req1 := httptest.NewRequest(http.MethodGet, "https://quic-go.net/file1.html", nil)
+	req2 := httptest.NewRequest(http.MethodGet, "https://quic-go.net/file2.html", nil)
+	var closed bool
+	cl.EXPECT().closeWhenIdle().Do(func() { closed = true }) // the replaced connection
+	cl.EXPECT().RoundTrip(req1).DoAndReturn(func(*http.Request) (*http.Response, error) {
+		// while req1 is in flight, req2 fails on the same connection and replaces it
+		_, err := tr.RoundTrip(req2)
+		require.NoError(t, err)
+		// req1 still uses that connection, although it has no stream on it yet
+		require.False(t, closed)
+		return nil, &errConnUnusable{errors.New("test")}
+	})
+	cl.EXPECT().RoundTrip(req2).Return(nil, &errConnUnusable{errors.New("test")})
+	cl.EXPECT().RoundTrip(req2).Return(&http.Response{Request: req2}, nil)
+	// req1 is retried on the connection that req2 dialed
+	cl.EXPECT().RoundTrip(req1).Return(&http.Response{Request: req1}, nil)
+
+	_, err := tr.RoundTrip(req1)
+	require.NoError(t, err)
+	require.Equal(t, 2, dialCount)
 }
 
 func TestTransportRequestContextCancellation(t *testing.T) {
@@ -412,8 +560,11 @@ func TestTransportDialSurvivesRequestCancellation(t *testing.T) {
 	conn, _ := newConnPair(t)
 	unblockDial := make(chan struct{})
 	tr := &Transport{
-		Dial: func(ctx context.Context, _ string, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
+		Dial: func(ctx context.Context, addr string, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
 			<-unblockDial
+			if addr == "unreachable.quic-go.net:443" {
+				return nil, assert.AnError
+			}
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -428,7 +579,17 @@ func TestTransportDialSurvivesRequestCancellation(t *testing.T) {
 	req1 := httptest.NewRequestWithContext(ctx, http.MethodGet, "https://quic-go.net/file1.html", nil)
 	_, err := tr.RoundTrip(req1)
 	require.ErrorIs(t, err, context.Canceled)
+	_, err = tr.RoundTrip(httptest.NewRequestWithContext(ctx, http.MethodGet, "https://unreachable.quic-go.net/", nil))
+	require.ErrorIs(t, err, context.Canceled)
 	close(unblockDial)
+
+	// ... and a failed dial leaves the pool even if no request waits for it
+	require.Eventually(t, func() bool {
+		tr.mutex.Lock()
+		defer tr.mutex.Unlock()
+		_, ok := tr.clients["unreachable.quic-go.net:443"]
+		return !ok
+	}, time.Second, time.Millisecond)
 
 	// ... so the next request can use the connection
 	req2 := httptest.NewRequest(http.MethodGet, "https://quic-go.net/file2.html", nil)
@@ -469,14 +630,25 @@ func TestTransportConnetionRedialHandshakeError(t *testing.T) {
 
 func TestTransportCloseEstablishedConnections(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
-	conn, serverConn := newConnPair(t)
+	// A retry replaces the first connection. Its mock stays open on closeWhenIdle,
+	// like a connection with requests on it, and Close reaches it all the same.
+	conn1, serverConn1 := newConnPair(t)
+	conn2, serverConn2 := newConnPair(t)
+	conns := make(chan *quic.Conn, 2)
+	conns <- conn1
+	conns <- conn2
 	tr := &Transport{
 		Dial: func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error) {
-			return conn, nil
+			return <-conns, nil
 		},
-		newClientConn: func(*quic.Conn) clientConn {
+		newClientConn: func(conn *quic.Conn) clientConn {
 			cl := NewMockClientConn(mockCtrl)
-			cl.EXPECT().RoundTrip(gomock.Any()).Return(&http.Response{}, nil)
+			if conn == conn1 {
+				cl.EXPECT().RoundTrip(gomock.Any()).Return(nil, &errConnUnusable{errors.New("test")})
+				cl.EXPECT().closeWhenIdle()
+			} else {
+				cl.EXPECT().RoundTrip(gomock.Any()).Return(&http.Response{}, nil)
+			}
 			return cl
 		},
 	}
@@ -485,14 +657,16 @@ func TestTransportCloseEstablishedConnections(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, tr.Close())
 
-	select {
-	case <-serverConn.Context().Done():
-		require.ErrorIs(t,
-			context.Cause(serverConn.Context()),
-			&quic.ApplicationError{Remote: true, ErrorCode: quic.ApplicationErrorCode(ErrCodeNoError)},
-		)
-	case <-time.After(time.Second):
-		t.Fatal("timeout")
+	for _, serverConn := range []*quic.Conn{serverConn1, serverConn2} {
+		select {
+		case <-serverConn.Context().Done():
+			require.ErrorIs(t,
+				context.Cause(serverConn.Context()),
+				&quic.ApplicationError{Remote: true, ErrorCode: quic.ApplicationErrorCode(ErrCodeNoError)},
+			)
+		case <-time.After(time.Second):
+			t.Fatal("timeout")
+		}
 	}
 }
 

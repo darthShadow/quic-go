@@ -668,6 +668,291 @@ func TestSendStreamLargeWriteBlocking(t *testing.T) {
 	})
 }
 
+// streamPacketSize returns the packet size at which a STREAM frame of the stream carries n bytes of data at offset.
+func streamPacketSize(streamID protocol.StreamID, offset protocol.ByteCount, n int) protocol.ByteCount {
+	return (&wire.StreamFrame{StreamID: streamID, Offset: offset, DataLenPresent: true, Data: make([]byte, n)}).Length(protocol.Version1)
+}
+
+// A packet that takes the short rest of a split frame also takes the bytes of the Write blocked behind it,
+// and that Write returns. A Write whose bytes were all taken must not stay parked on an empty buffer.
+func TestSendStreamTopUpUnblocksWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const streamID protocol.StreamID = 42
+		mockCtrl := gomock.NewController(t)
+		mockFC := newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount)
+		mockSender := NewMockStreamSender(mockCtrl)
+		str := newSendStream(context.Background(), streamID, mockSender, mockFC, false)
+		defer str.closeForShutdown(assert.AnError) // a failing run must not leave the writer blocked
+
+		first := make([]byte, protocol.MaxPacketBufferSize) // fills the buffered frame
+		second := make([]byte, 100)                         // does not fit next to it: its Write blocks
+		rand.Read(first)
+		rand.Read(second)
+		mockSender.EXPECT().onHasStreamData(streamID, str).Times(2)
+		n, err := str.Write(first)
+		require.NoError(t, err)
+		require.Equal(t, len(first), n)
+
+		type result struct {
+			n   int
+			err error
+		}
+		results := make(chan result, 1)
+		go func() {
+			n, err := str.Write(second)
+			results <- result{n: n, err: err}
+		}()
+		synctest.Wait()
+		require.Empty(t, results)
+
+		// the first packet leaves 50 bytes of the first Write behind
+		frame, _, state := str.popStreamFrame(streamPacketSize(streamID, 0, 1402), protocol.Version1)
+		require.Equal(t, sendStateReady, state)
+		require.Equal(t, first[:1402], frame.Frame.Data)
+		synctest.Wait()
+		require.Empty(t, results)
+
+		// the next packet takes the 50 bytes and all 100 bytes of the blocked Write
+		frame, _, state = str.popStreamFrame(streamPacketSize(streamID, 1402, 150), protocol.Version1)
+		require.Equal(t, protocol.ByteCount(1402), frame.Frame.Offset)
+		require.Equal(t, slices.Concat(first[1402:], second), frame.Frame.Data)
+		require.Equal(t, protocol.ByteCount(len(first)+len(second)), mockFC.bytesSent)
+		// The Write returns first: a Write left parked on an empty, non-nil buffer is the failure this test names,
+		// and it would also show in the send state, which must not be the first thing to fail.
+		synctest.Wait()
+		select {
+		case res := <-results:
+			require.NoError(t, res.err)
+			require.Equal(t, len(second), res.n)
+		default:
+			t.Fatal("the blocked Write did not return")
+		}
+		require.Equal(t, sendStateIdle, state)
+	})
+}
+
+// When the packets are popped twice before the second Write arrives, the 50 bytes left behind leave in a packet of their own.
+// That is the known residual of the top-up. It loses no data.
+func TestSendStreamTopUpShortRestBeforeSecondWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const streamID protocol.StreamID = 42
+		mockCtrl := gomock.NewController(t)
+		mockFC := newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount)
+		mockSender := NewMockStreamSender(mockCtrl)
+		str := newSendStream(context.Background(), streamID, mockSender, mockFC, false)
+
+		first := make([]byte, protocol.MaxPacketBufferSize)
+		second := make([]byte, 100)
+		rand.Read(first)
+		rand.Read(second)
+		mockSender.EXPECT().onHasStreamData(streamID, str).Times(2)
+		_, err := str.Write(first)
+		require.NoError(t, err)
+
+		frame, _, _ := str.popStreamFrame(streamPacketSize(streamID, 0, 1402), protocol.Version1)
+		require.Equal(t, first[:1402], frame.Frame.Data)
+		frame, _, state := str.popStreamFrame(streamPacketSize(streamID, 1402, 150), protocol.Version1)
+		require.Equal(t, sendStateIdle, state)
+		require.Equal(t, first[1402:], frame.Frame.Data) // 50 bytes: the second Write has not arrived
+
+		n, err := str.Write(second)
+		require.NoError(t, err)
+		require.Equal(t, len(second), n)
+		frame, _, _ = str.popStreamFrame(streamPacketSize(streamID, 1452, 100), protocol.Version1)
+		require.Equal(t, protocol.ByteCount(1452), frame.Frame.Offset)
+		require.Equal(t, second, frame.Frame.Data)
+		require.Equal(t, protocol.ByteCount(len(first)+len(second)), mockFC.bytesSent)
+	})
+}
+
+// A write deadline that expires while the Write is blocked returns how many bytes the top-up took.
+func TestSendStreamTopUpDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const streamID protocol.StreamID = 42
+		mockCtrl := gomock.NewController(t)
+		mockFC := newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount)
+		mockSender := NewMockStreamSender(mockCtrl)
+		str := newSendStream(context.Background(), streamID, mockSender, mockFC, false)
+		defer str.closeForShutdown(assert.AnError)
+
+		first := make([]byte, protocol.MaxPacketBufferSize)
+		second := make([]byte, 5000) // more than a frame holds: the rest of it stays blocked after the top-up
+		rand.Read(first)
+		rand.Read(second)
+		mockSender.EXPECT().onHasStreamData(streamID, str).Times(2)
+		_, err := str.Write(first)
+		require.NoError(t, err)
+		require.NoError(t, str.SetWriteDeadline(time.Now().Add(time.Second)))
+
+		type result struct {
+			n   int
+			err error
+		}
+		results := make(chan result, 1)
+		go func() {
+			n, err := str.Write(second)
+			results <- result{n: n, err: err}
+		}()
+		synctest.Wait()
+
+		frame, _, _ := str.popStreamFrame(streamPacketSize(streamID, 0, 1402), protocol.Version1)
+		require.Equal(t, first[:1402], frame.Frame.Data)
+		// the 50 bytes left behind and the first 400 bytes of the blocked Write
+		frame, _, state := str.popStreamFrame(streamPacketSize(streamID, 1402, 450), protocol.Version1)
+		require.Equal(t, sendStateReady, state)
+		require.Equal(t, slices.Concat(first[1402:], second[:400]), frame.Frame.Data)
+		synctest.Wait()
+		require.Empty(t, results)
+
+		<-time.After(2 * time.Second)
+		select {
+		case res := <-results:
+			require.ErrorIs(t, res.err, os.ErrDeadlineExceeded)
+			require.Equal(t, 400, res.n)
+		default:
+			t.Fatal("the deadline did not unblock the Write")
+		}
+		frame, _, _ = str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.Nil(t, frame.Frame)
+	})
+}
+
+// Random Write sizes, packet sizes and send window steps: every byte arrives once and in order,
+// the stream is charged one flow control byte per byte sent, and each Write returns its full length.
+// A Write that has returned holds no reference to its buffer: ReadFrom reuses one pooled buffer for every chunk.
+func TestSendStreamTopUpRandomized(t *testing.T) {
+	for seed := uint64(1); seed <= 100; seed++ {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testSendStreamTopUpRandomized(t, mrand.New(mrand.NewPCG(seed, seed)))
+			})
+		})
+	}
+}
+
+func testSendStreamTopUpRandomized(t *testing.T, rng *mrand.Rand) {
+	const streamID protocol.StreamID = 42
+	mockCtrl := gomock.NewController(t)
+	mockSender := NewMockStreamSender(mockCtrl)
+	mockSender.EXPECT().onHasStreamData(streamID, gomock.Any()).AnyTimes()
+	window := protocol.ByteCount(rng.IntN(4000))
+	mockFC := newTestStreamFlowControllerWithSendWindow(streamID, window)
+	str := newSendStream(context.Background(), streamID, mockSender, mockFC, false)
+	defer str.closeForShutdown(assert.AnError)
+
+	var chunks [][]byte
+	var data []byte
+	for len(data) < 40<<10 {
+		n := 1 + rng.IntN(100)
+		switch rng.IntN(10) {
+		case 0:
+			n = 32 << 10
+		case 1, 2, 3:
+			n = 100 + rng.IntN(3*protocol.MaxPacketBufferSize)
+		case 4:
+			n = 128<<10 + rng.IntN(172<<10) // the chunk sizes of ReadFrom, and more
+		}
+		chunk := make([]byte, n)
+		for i := range chunk {
+			chunk[i] = byte(rng.Uint32())
+		}
+		chunks = append(chunks, chunk)
+		data = append(data, chunk...)
+	}
+
+	writerDone := make(chan error, 1)
+	go func() {
+		for i, chunk := range chunks {
+			if n, err := str.Write(chunk); err != nil || n != len(chunk) {
+				writerDone <- fmt.Errorf("Write %d of %d bytes returned %d, %v", i, len(chunk), n, err)
+				return
+			}
+			// the caller may reuse its buffer now
+			for j := range chunk {
+				chunk[j] = 0xFF
+			}
+		}
+		writerDone <- str.Close()
+	}()
+
+	var received []byte
+	var finished bool
+	for i := 0; !finished; i++ {
+		require.Less(t, i, 100000, "the stream did not finish")
+		synctest.Wait()
+		select {
+		case err := <-writerDone:
+			require.NoError(t, err)
+		default:
+		}
+		maxBytes := protocol.ByteCount(100 + rng.IntN(protocol.MaxPacketBufferSize-100+1))
+		frame, _, _ := str.popStreamFrame(maxBytes, protocol.Version1)
+		if frame.Frame == nil {
+			// blocked on the send window: open it by a random step
+			window += protocol.ByteCount(1 + rng.IntN(3000))
+			str.updateSendWindow(window)
+			continue
+		}
+		require.Equal(t, protocol.ByteCount(len(received)), frame.Frame.Offset)
+		require.LessOrEqual(t, frame.Frame.Length(protocol.Version1), maxBytes)
+		received = append(received, frame.Frame.Data...)
+		finished = frame.Frame.Fin
+	}
+	require.Equal(t, data, received)
+	require.Equal(t, protocol.ByteCount(len(data)), mockFC.bytesSent)
+}
+
+// blockingReader returns its data, then blocks until release is closed, then returns io.EOF.
+type blockingReader struct {
+	data    []byte
+	release chan struct{}
+}
+
+func (r *blockingReader) Read(p []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	<-r.release
+	return 0, io.EOF
+}
+
+// ReadFrom passes on what a Read returns without waiting for more bytes.
+func TestSendStreamReadFromDoesNotWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const streamID protocol.StreamID = 42
+		mockCtrl := gomock.NewController(t)
+		mockSender := NewMockStreamSender(mockCtrl)
+		mockSender.EXPECT().onHasStreamData(streamID, gomock.Any()).AnyTimes()
+		mockFC := newTestStreamFlowControllerWithSendWindow(streamID, 1<<20)
+		str := newSendStream(context.Background(), streamID, mockSender, mockFC, false)
+		defer str.closeForShutdown(assert.AnError)
+
+		src := &blockingReader{data: bytes.Repeat([]byte{0x42}, 100), release: make(chan struct{})}
+		type result struct {
+			n   int64
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			n, err := str.ReadFrom(src)
+			done <- result{n, err}
+		}()
+
+		// the source is blocked in its second Read: its first 100 bytes must be on the stream
+		synctest.Wait()
+		frame, _, _ := str.popStreamFrame(protocol.MaxPacketBufferSize, protocol.Version1)
+		require.NotNil(t, frame.Frame, "the bytes of the first Read are held back until the source returns more")
+		require.Equal(t, bytes.Repeat([]byte{0x42}, 100), frame.Frame.Data)
+
+		close(src.release)
+		res := <-done
+		require.NoError(t, res.err)
+		require.Equal(t, int64(100), res.n)
+	})
+}
+
 func TestSendStreamCopyData(t *testing.T) {
 	const streamID protocol.StreamID = 42
 	mockCtrl := gomock.NewController(t)

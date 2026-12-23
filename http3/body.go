@@ -93,9 +93,23 @@ type requestBody struct {
 	connCtx      context.Context
 	rcvdSettings <-chan struct{}
 	getSettings  func() *Settings
+	// only set if the request asked for a 100 Continue
+	response *responseWriter
 }
 
 var _ io.ReadCloser = &requestBody{}
+
+// Read reads the request body. The first call sends the 100 Continue the client asked for,
+// unless the handler already sent a final status. If the 100 Continue can't be sent,
+// Read returns that error, as the client might be waiting for it before sending the body.
+func (r *requestBody) Read(b []byte) (int, error) {
+	if r.response != nil {
+		if err := r.response.sendContinue(); err != nil {
+			return 0, err
+		}
+	}
+	return r.body.Read(b)
+}
 
 func newRequestBody(str *Stream, contentLength int64, trailer *http.Header, connCtx context.Context, rcvdSettings <-chan struct{}, getSettings func() *Settings) *requestBody {
 	return &requestBody{
@@ -110,10 +124,14 @@ type hijackableBody struct {
 	body body
 
 	// only set for the http.Response
-	// The channel is closed when the user is done with this response:
-	// either when Read() errors, or when Close() is called.
+	// reqDone is closed when the user is done with this response:
+	// either when Read() fails with an error other than io.EOF, or when Close() is called.
 	reqDone     chan<- struct{}
 	reqDoneOnce sync.Once
+	// respEOF is closed when Read() returns io.EOF, i.e. when the response ended cleanly.
+	// The user might still have to close the response.
+	respEOF     chan<- struct{}
+	respEOFOnce sync.Once
 }
 
 var _ io.ReadCloser = &hijackableBody{}
@@ -127,10 +145,21 @@ func newResponseBody(str *Stream, contentLength int64, trailer *http.Header, don
 
 func (r *hijackableBody) Read(b []byte) (int, error) {
 	n, err := r.body.Read(b)
-	if err != nil {
+	switch {
+	case err == io.EOF:
+		r.responseEnded()
+	case err != nil:
 		r.requestDone()
 	}
 	return n, err
+}
+
+func (r *hijackableBody) responseEnded() {
+	if r.respEOF != nil {
+		r.respEOFOnce.Do(func() {
+			close(r.respEOF)
+		})
+	}
 }
 
 func (r *hijackableBody) requestDone() {

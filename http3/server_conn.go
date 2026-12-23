@@ -13,6 +13,8 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/qlogwriter"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // RawServerConn is an HTTP/3 server connection.
@@ -163,6 +165,10 @@ func (c *RawServerConn) handleRequestStream(str *stateTrackingStream) {
 	}
 
 	r := newResponseWriter(hstr, conn, req.Method, c.logger)
+	if contentLength != 0 && httpguts.HeaderValuesContainsToken(req.Header["Expect"], "100-continue") {
+		r.continuePending.Store(true)
+		body.response = r
+	}
 	handler := c.requestHandler
 	if handler == nil {
 		handler = http.DefaultServeMux
@@ -203,8 +209,9 @@ func (c *RawServerConn) handleRequestStream(str *stateTrackingStream) {
 	}
 
 	// Abort the stream if the response is incomplete: flushing failed, or the handler returned
-	// after a write failed partway through a DATA frame, which would leave the frame truncated.
-	if err := r.Finish(); err != nil || hstr.hasUnfinishedFrame() {
+	// after a write failed partway through a DATA frame, which would leave the frame truncated,
+	// or after a Write failed to take all of its data.
+	if err := r.Finish(); err != nil || hstr.hasUnfinishedFrame() || r.droppedWrite {
 		str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		return

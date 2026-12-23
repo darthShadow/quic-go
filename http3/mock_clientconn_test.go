@@ -120,6 +120,42 @@ func (c *MockClientConnRoundTripCall) DoAndReturn(f func(*http.Request) (*http.R
 	return c
 }
 
+// closeWhenIdle mocks base method.
+func (m *MockClientConn) closeWhenIdle() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "closeWhenIdle")
+}
+
+// closeWhenIdle indicates an expected call of closeWhenIdle.
+func (mr *MockClientConnMockRecorder) closeWhenIdle() *MockClientConncloseWhenIdleCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "closeWhenIdle", reflect.TypeOf((*MockClientConn)(nil).closeWhenIdle))
+	return &MockClientConncloseWhenIdleCall{Call: call}
+}
+
+// MockClientConncloseWhenIdleCall wrap *gomock.Call
+type MockClientConncloseWhenIdleCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockClientConncloseWhenIdleCall) Return() *MockClientConncloseWhenIdleCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockClientConncloseWhenIdleCall) Do(f func()) *MockClientConncloseWhenIdleCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockClientConncloseWhenIdleCall) DoAndReturn(f func()) *MockClientConncloseWhenIdleCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // handleUnidirectionalStream mocks base method.
 func (m *MockClientConn) handleUnidirectionalStream(arg0 *quic.ReceiveStream) {
 	m.ctrl.T.Helper()
