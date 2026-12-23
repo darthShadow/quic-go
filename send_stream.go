@@ -3,6 +3,7 @@ package quic
 import (
 	"context"
 	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -130,6 +131,32 @@ func (s *SendStream) isAppLimited() bool {
 // If the stream was closed, the error is [ErrStreamClosed].
 func (s *SendStream) Write(p []byte) (int, error) {
 	return s.WriteWithLimit(p, nil)
+}
+
+// copyChunkSize is the largest chunk that [SendStream.ReadFrom] passes to Write.
+const copyChunkSize = 128 << 10
+
+var copyChunkPool = sync.Pool{New: func() any { return new([copyChunkSize]byte) }}
+
+// copyChunks copies src to w through a pooled buffer, passing what each src.Read returns to w.Write.
+// The wrappers hide w's ReadFrom, which would call copyChunks again, and src's WriteTo,
+// which picks its own chunk size: *os.File's falls back to io.Copy's 32 KiB buffer.
+func copyChunks(w io.Writer, src io.Reader) (int64, error) {
+	buf := copyChunkPool.Get().(*[copyChunkSize]byte)
+	defer copyChunkPool.Put(buf)
+	return io.CopyBuffer(struct{ io.Writer }{w}, struct{ io.Reader }{src}, buf[:])
+}
+
+// ReadFrom copies data from r to the stream until r returns io.EOF or an error,
+// and returns the number of bytes written.
+// It passes what each r.Read returns, up to 128 KiB, to [SendStream.Write] in one call,
+// and never waits for r to fill a chunk.
+// io.Copy uses ReadFrom unless r implements io.WriterTo; io.CopyBuffer's buffer is not used.
+// The write deadline applies to each Write, but it doesn't interrupt a Read blocked on r.
+// A type that embeds *SendStream and overrides Write must also override ReadFrom,
+// or io.Copy bypasses its Write.
+func (s *SendStream) ReadFrom(r io.Reader) (int64, error) {
+	return copyChunks(s, r)
 }
 
 // WriteWithLimit writes data to the stream, subject to an additional send limit.
@@ -447,7 +474,7 @@ func (s *SendStream) popNewStreamFrameForPacket(maxBytes protocol.ByteCount, v p
 		maxDataLen = min(maxDataLen, reliableOffset-s.writeOffset)
 	}
 	if s.nextFrame != nil {
-		maxDataLen = min(maxDataLen, s.nextFrame.MaxDataLen(maxBytes, v), s.nextFrame.DataLen())
+		maxDataLen = min(maxDataLen, s.nextFrame.MaxDataLen(maxBytes, v), s.nextFrame.DataLen()+s.topUpLen())
 	} else {
 		f := wire.StreamFrame{
 			StreamID:       s.streamID,
@@ -494,6 +521,19 @@ func (s *SendStream) popNewStreamFrameForPacket(maxBytes protocol.ByteCount, v p
 	return f, blocked, hasMoreData
 }
 
+// topUpLen returns how many bytes of a blocked Write the next STREAM frame may take on top of nextFrame.
+// Without it, the short rest of a split frame leaves in a packet of its own while the Write waits behind it.
+// The caller has a nextFrame, and its other limits (flow control, the packet size and, after a cancellation, the reliable size) still clamp the result.
+// A reserved frame and a limited write keep their paths, and the frame keeps its packet-sized buffer.
+// It never waits for more data.
+func (s *SendStream) topUpLen() protocol.ByteCount {
+	if s.nextFrameReserved || s.writeLimiter != nil {
+		return 0
+	}
+	room := protocol.ByteCount(cap(s.nextFrame.Data)) - s.nextFrame.DataLen()
+	return min(room, protocol.ByteCount(len(s.dataForWriting)))
+}
+
 // maybeGetBlockedFrame returns a STREAM_DATA_BLOCKED frame if the stream just became blocked on stream flow control.
 func (s *SendStream) maybeGetBlockedFrame() *wire.StreamDataBlockedFrame {
 	// Flow control for a reserved frame was consumed when it was queued. Don't
@@ -525,6 +565,11 @@ func (s *SendStream) popNewStreamFrame(maxDataLen protocol.ByteCount) (_ *wire.S
 			s.nextFrame = nextFrame
 			s.nextFrameReserved = nextFrameReserved
 			return f, true
+		}
+		if nextFrame.DataLen() < maxDataLen {
+			// popNewStreamFrameForPacket allows this only when topUpLen does: fill the packet from the blocked Write.
+			s.getDataForWriting(nextFrame, maxDataLen-nextFrame.DataLen())
+			return nextFrame, s.dataForWriting != nil
 		}
 		if nextFrame.DataLen() > maxDataLen {
 			s.nextFrame = s.newPooledStreamFrame(s.writeOffset+maxDataLen, nextFrame.Data[maxDataLen:])
@@ -589,16 +634,18 @@ func (s *SendStream) popRetransmissionFrame(maxBytes protocol.ByteCount, v proto
 	return ackhandler.StreamFrame{Frame: f, Handler: (*sendStreamAckHandler)(s)}, hasMore
 }
 
+// getDataForWriting appends up to maxBytes of dataForWriting to the data f already holds.
 func (s *SendStream) getDataForWriting(f *wire.StreamFrame, maxBytes protocol.ByteCount) {
+	l := len(f.Data)
 	if protocol.ByteCount(len(s.dataForWriting)) <= maxBytes {
-		f.Data = f.Data[:len(s.dataForWriting)]
-		copy(f.Data, s.dataForWriting)
+		f.Data = f.Data[:l+len(s.dataForWriting)]
+		copy(f.Data[l:], s.dataForWriting)
 		s.dataForWriting = nil
 		s.signalWrite()
 		return
 	}
-	f.Data = f.Data[:maxBytes]
-	copy(f.Data, s.dataForWriting)
+	f.Data = f.Data[:l+int(maxBytes)]
+	copy(f.Data[l:], s.dataForWriting)
 	s.dataForWriting = s.dataForWriting[maxBytes:]
 	if s.canBufferStreamFrame() {
 		s.signalWrite()

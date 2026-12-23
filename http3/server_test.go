@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"sync"
 	"testing"
@@ -535,6 +536,128 @@ func TestServerHandlerReturnsMidFrame(t *testing.T) {
 	str.SetReadDeadline(time.Now().Add(time.Second))
 	_, err = io.ReadAll(str)
 	require.ErrorIs(t, err, &quic.StreamError{StreamID: str.StreamID(), ErrorCode: quic.StreamErrorCode(ErrCodeRequestCanceled), Remote: true})
+}
+
+// A Write that fails without sending any of its data leaves no unfinished DATA frame,
+// but a handler that returns after it has left the response incomplete: the stream is reset, not finished.
+func TestServerHandlerReturnsAfterFailedWrite(t *testing.T) {
+	t.Run("header sent", func(t *testing.T) {
+		testServerHandlerReturnsAfterFailedWrite(t, func(w http.ResponseWriter) {
+			http.NewResponseController(w).Flush()
+		})
+	})
+	t.Run("header unsent", func(t *testing.T) {
+		testServerHandlerReturnsAfterFailedWrite(t, func(http.ResponseWriter) {})
+	})
+	t.Run("small write buffered", func(t *testing.T) {
+		testServerHandlerReturnsAfterFailedWrite(t, func(w http.ResponseWriter) {
+			w.Write([]byte("foobar"))
+		})
+	})
+}
+
+func testServerHandlerReturnsAfterFailedWrite(t *testing.T, prepare func(http.ResponseWriter)) {
+	clientConn, serverConn := newConnPair(t)
+	str, err := clientConn.OpenStream()
+	require.NoError(t, err)
+	_, err = str.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
+	require.NoError(t, err)
+	require.NoError(t, str.Close())
+
+	writeErr := make(chan error, 1)
+	s := &Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rc := http.NewResponseController(w)
+			prepare(w)
+			// the write deadline has already expired, so the write fails without sending anything
+			rc.SetWriteDeadline(time.Now().Add(-time.Second))
+			_, err := w.Write(make([]byte, 2*maxSmallResponseSize))
+			writeErr <- err
+			rc.SetWriteDeadline(time.Time{})
+		}),
+	}
+	go s.ServeQUICConn(serverConn)
+	defer s.Close()
+
+	select {
+	case err := <-writeErr:
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	case <-time.After(time.Second):
+		t.Fatal("timeout")
+	}
+	str.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = io.ReadAll(str)
+	require.ErrorIs(t, err, &quic.StreamError{StreamID: str.StreamID(), ErrorCode: quic.StreamErrorCode(ErrCodeRequestCanceled), Remote: true})
+}
+
+// The client of a request with "Expect: 100-continue" gets the 100 when the handler first reads the body.
+func TestServerExpectContinue(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// the status of the response header, before the handler reads the body
+		status int
+		// the write deadline is expired until the first body read failed
+		expired bool
+		want    []string // the status of each HEADERS frame
+	}{
+		{name: "sent on the first body read", want: []string{"100", "200"}},
+		{name: "still sent after early hints", status: http.StatusEarlyHints, want: []string{"103", "100", "200"}},
+		{name: "not sent twice", status: http.StatusContinue, want: []string{"100", "200"}},
+		{name: "not sent after the final status", status: http.StatusForbidden, want: []string{"403"}},
+		{name: "a failed send fails the read", expired: true, want: []string{"100", "200"}},
+		{name: "a failed 100 from the handler too", status: http.StatusContinue, expired: true, want: []string{"100", "200"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientConn, serverConn := newConnPair(t)
+			str, err := clientConn.OpenStream()
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, "https://www.example.com", bytes.NewReader([]byte("foobar")))
+			req.Header.Set("Expect", "100-continue")
+			// only send the header, which declares the length of the body that follows later
+			var header bytes.Buffer
+			require.NoError(t, newRequestWriter().WriteRequestHeader(&header, req, false, str.StreamID(), nil))
+			_, err = str.Write(header.Bytes())
+			require.NoError(t, err)
+
+			readErr := make(chan error, 1)
+			s := &Server{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					rc := http.NewResponseController(w)
+					if tc.expired {
+						rc.SetWriteDeadline(time.Unix(1, 0))
+					}
+					if tc.status != 0 {
+						w.WriteHeader(tc.status)
+					}
+					if tc.expired {
+						_, err := r.Body.Read(make([]byte, 1))
+						readErr <- err
+						rc.SetWriteDeadline(time.Time{})
+					}
+					io.ReadAll(r.Body)
+				}),
+			}
+			go s.ServeQUICConn(serverConn)
+			defer s.Close()
+
+			if tc.expired {
+				select {
+				case err := <-readErr:
+					require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+				case <-time.After(time.Second):
+					t.Fatal("the body read waits for a client that didn't get the 100 Continue")
+				}
+			}
+			str.SetReadDeadline(time.Now().Add(time.Second))
+			for _, status := range tc.want[:len(tc.want)-1] {
+				require.Equal(t, []string{status}, decodeHeader(t, str)[":status"])
+			}
+			_, err = str.Write(getDataFrame([]byte("foobar")))
+			require.NoError(t, err)
+			require.NoError(t, str.Close())
+			require.Equal(t, []string{tc.want[len(tc.want)-1]}, decodeHeader(t, str)[":status"])
+		})
+	}
 }
 
 func TestServerRequestHeaderTooLarge(t *testing.T) {

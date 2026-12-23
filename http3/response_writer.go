@@ -3,14 +3,18 @@ package http3
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/textproto"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/qpack"
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3/qlog"
 
 	"golang.org/x/net/http/httpguts"
@@ -48,11 +52,17 @@ type responseWriter struct {
 	numWritten     int64 // bytes written
 	headerComplete bool  // set once WriteHeader is called with a status code >= 200
 	headerWritten  bool  // set once the response header has been serialized to the stream
+	droppedWrite   bool  // set if the last Write that had data failed to take all of it
 	isHead         bool
 	isConnect      bool
 	trailerWritten bool // set once the response trailers has been serialized to the stream
 
 	hijacked bool // set on HTTPStream is called
+
+	// Set until a 100 Continue or the final status is sent, if the request asked for a 100 Continue.
+	// Request.Body.Read sends it, possibly on a different goroutine than the one writing the response.
+	continuePending atomic.Bool
+	continueMu      sync.Mutex // held while sending a header as long as continuePending is set
 
 	logger *slog.Logger
 }
@@ -96,6 +106,13 @@ func (w *responseWriter) WriteHeader(status int) {
 	if status < 100 || status > 999 {
 		panic(fmt.Sprintf("invalid WriteHeader code %v", status))
 	}
+	if w.continuePending.Load() {
+		w.continueMu.Lock()
+		defer w.continueMu.Unlock()
+		if status >= 200 {
+			defer w.continuePending.Store(false)
+		}
+	}
 	w.status = status
 
 	// immediately write 1xx headers
@@ -103,6 +120,9 @@ func (w *responseWriter) WriteHeader(status int) {
 		// WriteHeader can't return an error, so a failed informational header isn't resumed
 		if err := w.writeHeader(status); err != nil {
 			w.buf = nil
+		} else if status == http.StatusContinue {
+			// A failed 100 Continue stays pending, so that Request.Body.Read reports the error.
+			w.continuePending.Store(false)
 		}
 		return
 	}
@@ -130,6 +150,47 @@ func (w *responseWriter) WriteHeader(status int) {
 			w.header.Del("Content-Length")
 		}
 	}
+}
+
+// sendContinue sends the 100 Continue that the request asked for, if it is still pending.
+// If that fails, it stays pending.
+// It doesn't touch the response header, which the handler might be changing.
+func (w *responseWriter) sendContinue() error {
+	if !w.continuePending.Load() {
+		return nil
+	}
+	w.continueMu.Lock()
+	defer w.continueMu.Unlock()
+	if !w.continuePending.Load() {
+		return nil
+	}
+
+	if !w.str.addQlogProducer() {
+		return nil
+	}
+	defer w.str.removeQlogProducer()
+
+	status := qpack.HeaderField{Name: ":status", Value: strconv.Itoa(http.StatusContinue)}
+	var headers bytes.Buffer
+	if err := qpack.NewEncoder(&headers).WriteField(status); err != nil {
+		return err
+	}
+	buf := (&headersFrame{Length: uint64(headers.Len())}).Append(nil)
+	buf = append(buf, headers.Bytes()...)
+	if w.str.qlogger != nil {
+		qlogCreatedHeadersFrame(w.str.qlogger, w.str.StreamID(), len(buf), headers.Len(), []qlog.HeaderField{{Name: status.Name, Value: status.Value}})
+	}
+	n, err := w.str.writeHeader(buf, false)
+	if err != nil {
+		// If the frame was only partly written, nothing else can follow on the stream.
+		if n > 0 && n < len(buf) {
+			w.str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		}
+		return err
+	}
+	// only after the frame was written, so that no other write can run at the same time
+	w.continuePending.Store(false)
+	return nil
 }
 
 func (w *responseWriter) sniffContentType(p []byte) {
@@ -173,12 +234,30 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		if len(w.smallResponseBuf)+len(p) < maxSmallResponseSize {
 			w.smallResponseBuf = append(w.smallResponseBuf, p...)
 			w.numWritten += int64(len(p))
+			if len(p) > 0 {
+				w.droppedWrite = false
+			}
 			return len(p), nil
 		}
 	}
 	n, err := w.doWrite(p)
 	w.numWritten += int64(n)
+	if len(p) > 0 {
+		// A response that ends now is missing the rest of p, even if no DATA frame is unfinished.
+		w.droppedWrite = n < len(p)
+	}
 	return n, err
+}
+
+var _ io.ReaderFrom = &responseWriter{}
+
+// ReadFrom copies the response body from src through Write, in chunks of up to 128 KiB,
+// so that io.Copy and http.ServeContent write large DATA frames.
+// It never waits for src to fill a chunk.
+// If src is longer than a declared Content-Length, the chunk that crosses it is not sent
+// and ReadFrom returns http.ErrContentLength.
+func (w *responseWriter) ReadFrom(src io.Reader) (int64, error) {
+	return copyChunks(w, src)
 }
 
 func (w *responseWriter) doWrite(p []byte) (int, error) {
@@ -213,6 +292,11 @@ func (w *responseWriter) writeHeader(status int) error {
 	}
 	n, err := w.str.writeHeader(w.buf, status >= 200)
 	if err != nil && n < len(w.buf) {
+		// A final header is completed by the next call. An informational one isn't,
+		// so if part of it was sent, nothing else can follow on the stream.
+		if status < 200 && n > 0 {
+			w.str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		}
 		w.buf = w.buf[n:]
 		return err
 	}
@@ -388,6 +472,13 @@ func (w *responseWriter) SetReadDeadline(deadline time.Time) error {
 
 func (w *responseWriter) SetWriteDeadline(deadline time.Time) error {
 	return w.str.SetWriteDeadline(deadline)
+}
+
+// EnableFullDuplex implements the method that [http.ResponseController] looks for.
+// An HTTP/3 handler can always read the request body while it writes the response,
+// so there is nothing to enable.
+func (w *responseWriter) EnableFullDuplex() error {
+	return nil
 }
 
 // copied from http2/http2.go
