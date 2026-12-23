@@ -111,6 +111,9 @@ type Config struct {
 	// BBRLossThresholdPercent is BBR's tolerated loss percentage, from 1 to 100.
 	// Zero uses 2 percent. It has no effect with the default congestion sender.
 	BBRLossThresholdPercent uint8
+	// PMTUBlackHoleDetection enables fallback to 1200 bytes on a post-handshake
+	// data-packet EMSGSIZE or two consecutive PTOs, followed by MTU discovery.
+	PMTUBlackHoleDetection bool
 	// ACKDecimation changes ACKs sent by this endpoint for application data:
 	// after 100 received packets, ACK every 10 ack-eliciting packets with a delay
 	// bounded by min(25 ms, min RTT / 4), and ACK an ack-eliciting packet at
@@ -118,6 +121,12 @@ type Config struct {
 	// packets. It applies to clients and servers and is off by default. It does
 	// not change the peer's ACK policy.
 	ACKDecimation bool
+	// BlockReceiveQueue makes the transport's receive loop wait when this
+	// connection's queue of unprocessed packets is full, instead of dropping
+	// packets, so the kernel socket buffer holds them. While it waits, no
+	// connection on the same Transport receives packets. Do not enable it on
+	// servers.
+	BlockReceiveQueue bool
 
 	// GetConfigForClient is called for incoming connections.
 	// If the error is not nil, the connection attempt is refused.

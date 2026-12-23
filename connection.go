@@ -56,6 +56,10 @@ type receivedPacket struct {
 	ecn protocol.ECN
 
 	info udp.PacketInfo // only valid if the contained IP address is valid
+
+	// subscribed is set by Transport.deliverPacket: the packet arrived on the delivering goroutine of a
+	// subscribed net.PacketConn, which serves every connection of the Transport and must not wait for a trace writer.
+	subscribed bool
 }
 
 type receivedPacketWithChecksum struct {
@@ -186,7 +190,11 @@ type Conn struct {
 
 	notifyReceivedPacket chan struct{}
 	sendingScheduled     chan struct{}
+	probeNow             chan struct{}
 	receivedPackets      receivedPacketQueue
+	// deferredDropEvents counts the subscribed packets that a full receivedPackets queue refused, whose
+	// PacketDropped events the run loop records (recordDeferredDrops).
+	deferredDropEvents atomic.Uint64
 
 	// closeChan is used to notify the run loop that it should terminate
 	closeChan chan struct{}
@@ -244,6 +252,17 @@ type Conn struct {
 	qlogTrace qlogwriter.Trace
 	qlogger   qlogwriter.Recorder
 	logger    utils.Logger
+}
+
+// ProbeNow requests up to two PING-only packets when the connection is in PTO
+// backoff with outstanding 1-RTT data. It returns immediately and merges queued
+// requests. Outside backoff or after closure, a request has no effect. Probes
+// preserve the scheduled timeout, outstanding frames, and congestion state.
+func (c *Conn) ProbeNow() {
+	select {
+	case c.probeNow <- struct{}{}:
+	default:
+	}
 }
 
 var _ streamSender = &Conn{}
@@ -337,6 +356,7 @@ var newConnection = func(
 		s.config.congestionConfig(),
 	)
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
+	s.connStats.MTU.Store(uint32(s.config.initialPacketSize()))
 	statelessResetToken := statelessResetter.GetStatelessResetToken(srcConnID)
 	params := &wire.TransportParameters{
 		InitialMaxStreamDataBidiLocal:   protocol.ByteCount(s.config.InitialStreamReceiveWindow),
@@ -475,6 +495,7 @@ var newClientConnection = func(
 		s.config.congestionConfig(),
 	)
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
+	s.connStats.MTU.Store(uint32(s.config.initialPacketSize()))
 	params := &wire.TransportParameters{
 		InitialMaxStreamDataBidiRemote: protocol.ByteCount(s.config.InitialStreamReceiveWindow),
 		InitialMaxStreamDataBidiLocal:  protocol.ByteCount(s.config.InitialStreamReceiveWindow),
@@ -526,7 +547,7 @@ var newClientConnection = func(
 func (c *Conn) preSetup(r *pathReceiver) {
 	c.largestRcvdAppData = protocol.InvalidPacketNumber
 	c.cryptoStreamManager = newCryptoStreamManager(c.perspective)
-	c.sendQueue = newSendQueue(c.conn)
+	c.sendQueue = newSendQueue(c.conn, c.config.PMTUBlackHoleDetection)
 	c.retransmissionQueue = newRetransmissionQueue()
 	c.frameParser = *wire.NewFrameParser(
 		c.config.EnableDatagrams,
@@ -560,8 +581,12 @@ func (c *Conn) preSetup(r *pathReceiver) {
 	c.framer = newFramer(c.connFlowController)
 	c.receivedPackets.Init(r)
 	c.notifyReceivedPacket = make(chan struct{}, 1)
+	if c.config.BlockReceiveQueue {
+		c.receivedPackets.Block(c.notifyReceivedPacket)
+	}
 	c.closeChan = make(chan struct{}, 1)
 	c.sendingScheduled = make(chan struct{}, 1)
+	c.probeNow = make(chan struct{}, 1)
 	c.handshakeCompleteChan = make(chan struct{})
 
 	now := monotime.Now()
@@ -669,7 +694,14 @@ runLoop:
 			case <-c.timer.C:
 				c.timerState.fired()
 			case <-c.sendingScheduled:
+			case <-c.probeNow:
+				if err := c.sendProbeNow(monotime.Now()); err != nil {
+					c.setCloseError(&closeError{err: err})
+					break runLoop
+				}
 			case <-sendQueueAvailable:
+			case size := <-c.sendMsgSizeErrors():
+				c.handleDataMsgSizeError(monotime.Now(), size)
 			case <-c.notifyReceivedPacket:
 				wasProcessed, err := c.handlePackets()
 				if err != nil {
@@ -686,11 +718,21 @@ runLoop:
 		// Check for loss detection timeout.
 		// This could cause packets to be declared lost, and retransmissions to be enqueued.
 		now := monotime.Now()
+		select {
+		case size := <-c.sendMsgSizeErrors():
+			c.handleDataMsgSizeError(now, size)
+		default:
+		}
 		if timeout := c.sentPacketHandler.GetLossDetectionTimeout(); !timeout.IsZero() && !timeout.After(now) {
+			before := c.pmtuPTOCount()
 			if err := c.sentPacketHandler.OnLossDetectionTimeout(now); err != nil {
 				c.setCloseError(&closeError{err: err})
 				break runLoop
 			}
+			if after := c.pmtuPTOCount(); after > before && after >= 2 {
+				c.recoverPathMTU(now, "pto")
+			}
+
 		}
 
 		if keepAliveTime := c.nextKeepAliveTime(); !keepAliveTime.IsZero() && !now.Before(keepAliveTime) {
@@ -756,6 +798,9 @@ runLoop:
 	c.cryptoStreamHandler.Close()
 	c.sendQueue.Close() // close the send queue before sending the CONNECTION_CLOSE
 	c.handleCloseError(closeErr)
+	// A drop counted before this point is recorded before the qlogger closes. One counted later is not
+	// recorded: nothing records after Close.
+	c.recordDeferredDrops()
 	if c.qlogger != nil {
 		c.qlogger.Close()
 	}
@@ -833,6 +878,14 @@ type ConnectionStats struct {
 	// reading and is the zero time when DeliveryRate has no estimate.
 	DeliveryRateTime time.Time
 
+	// MTU is the size in bytes of the largest QUIC packet the connection sends on the
+	// active network path, excluding UDP and IP headers. It starts at the configured
+	// initial packet size (1280 bytes when Config.InitialPacketSize is zero), rises as
+	// Path MTU Discovery probes are acknowledged, and falls back to the minimum after a
+	// black-hole recovery. A path migration resets it to Config.InitialPacketSize, or
+	// to 1200 bytes, the smallest QUIC packet size, when that is zero.
+	MTU uint16
+
 	// BytesSent is the number of bytes sent on the underlying connection,
 	// including retransmissions. Does not include UDP or any other outer
 	// framing.
@@ -856,6 +909,20 @@ type ConnectionStats struct {
 	// (does not monotonically increase, because packets that are declared lost
 	// can subsequently be received).
 	PacketsLost uint64
+
+	// LastAcked1RTTSentAt is when this endpoint sent the newest packet that the peer
+	// has acknowledged, counting ack-eliciting 1-RTT packets on the active network
+	// path. Path probes don't count. A packet acknowledged after it was declared lost
+	// counts only if the connection still tracks the loss, and on a connection that
+	// uses 0-RTT that can also be a 0-RTT packet. It carries a monotonic clock
+	// reading. It is the zero time until such an acknowledgment arrives, and again
+	// after a path migration until one arrives for the new path.
+	LastAcked1RTTSentAt time.Time
+	// LastAcked1RTTRecvAt is when the packet carrying that acknowledgment arrived.
+	// It is the zero time exactly when LastAcked1RTTSentAt is, and the two are read
+	// together. An acknowledgment of nothing newer leaves both unchanged. A call that
+	// finds them changing on every attempt to read them reports both as zero.
+	LastAcked1RTTRecvAt time.Time
 }
 
 // ConnectionStats returns statistics about the connection.
@@ -868,6 +935,10 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 		MeanDeviation: c.rttStats.MeanDeviation(),
 
 		CongestionWindow: c.connStats.CongestionWindow.Load(),
+
+		// The MTU comes from the atomic mirror. Never read c.mtuDiscoverer here: the
+		// run loop owns it, and this method runs on any goroutine.
+		MTU: uint16(c.connStats.MTU.Load()),
 
 		BytesSent:       c.connStats.BytesSent.Load(),
 		PacketsSent:     c.connStats.PacketsSent.Load(),
@@ -882,6 +953,8 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 		stats.DeliveryRateAppLimited = rate.AppLimited
 		stats.DeliveryRateTime = rate.SampledAt.ToTime()
 	}
+	sentAt, recvAt := c.connStats.LastAcked1RTT()
+	stats.LastAcked1RTTSentAt, stats.LastAcked1RTTRecvAt = sentAt.ToTime(), recvAt.ToTime()
 	return stats
 }
 
@@ -979,7 +1052,7 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 		c.mtuDiscoverer.Start(now)
 	}
 	c.sendQueue.Close()
-	c.sendQueue = newSendQueue(c.conn)
+	c.sendQueue = newSendQueue(c.conn, c.config.PMTUBlackHoleDetection)
 	go func() {
 		if err := c.sendQueue.Run(); err != nil {
 			c.destroyImpl(err)
@@ -1059,6 +1132,7 @@ func (c *Conn) handleHandshakeConfirmed(now monotime.Time) error {
 const maxPacketsToProcess = 32
 
 func (c *Conn) handlePackets() (wasProcessed bool, _ error) {
+	c.recordDeferredDrops()
 	// Process packets from the receivedPackets queue.
 	// Limit the number of packets to process to maxPacketsToProcess,
 	// so we eventually get a chance to send out an ACK when receiving a lot of packets.
@@ -2095,23 +2169,54 @@ func (c *Conn) queuePacket(p receivedPacket, source *pathReceiver) {
 	// Discard packets once the amount of queued packets is larger than
 	// the channel size, protocol.MaxConnUnprocessedPackets
 	if !c.receivedPackets.Push(p, source) {
-		if c.qlogger != nil {
-			var datagramPayloadChecksum qlog.DatagramPayloadChecksum
-			if wire.IsLongHeaderPacket(p.data[0]) {
-				datagramPayloadChecksum = qlog.CalculateDatagramPayloadChecksum(p.data)
+		// A cleared queue belongs to a closed connection: its packets are no overload, and its qlog recorder is closed.
+		if !c.receivedPackets.Cleared() {
+			switch {
+			case c.qlogger == nil:
+			case p.subscribed:
+				// The delivering goroutine serves every connection of the Transport. A qlog writer that falls
+				// behind blocks RecordEvent, so the run loop records the event.
+				c.deferredDropEvents.Add(1)
+				select {
+				case c.notifyReceivedPacket <- struct{}{}:
+				default:
+				}
+			default:
+				var datagramPayloadChecksum qlog.DatagramPayloadChecksum
+				if wire.IsLongHeaderPacket(p.data[0]) {
+					datagramPayloadChecksum = qlog.CalculateDatagramPayloadChecksum(p.data)
+				}
+				c.qlogger.RecordEvent(qlog.PacketDropped{
+					Raw:                     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
+					DatagramPayloadChecksum: datagramPayloadChecksum,
+					Trigger:                 qlog.PacketDropDOSPrevention,
+				})
 			}
-			c.qlogger.RecordEvent(qlog.PacketDropped{
-				Raw:                     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
-				DatagramPayloadChecksum: datagramPayloadChecksum,
-				Trigger:                 qlog.PacketDropDOSPrevention,
-			})
 		}
+		// The packet was not queued, so nothing else puts its buffer back.
+		p.buffer.Decrement()
+		p.buffer.MaybeRelease()
 		return
 	}
 
 	select {
 	case c.notifyReceivedPacket <- struct{}{}:
 	default:
+	}
+}
+
+// recordDeferredDrops records one PacketDropped event for each drop that queuePacket counted in
+// deferredDropEvents. Only the run loop calls it: before it handles packets, and in teardown before the qlogger closes.
+func (c *Conn) recordDeferredDrops() {
+	if c.qlogger == nil {
+		return
+	}
+	n := c.deferredDropEvents.Swap(0)
+	for range n {
+		c.qlogger.RecordEvent(qlog.PacketDropped{
+			Raw:     qlog.RawInfo{Length: qlog.OmitLength, PayloadLength: qlog.OmitLength},
+			Trigger: qlog.PacketDropDOSPrevention,
+		})
 	}
 }
 
@@ -2600,6 +2705,7 @@ func (c *Conn) applyTransportParameters() {
 	}
 	if c.mtuDiscoverer != nil {
 		c.mtuDiscoverer = newMTUDiscoverer(c.rttStats, c.mtuDiscoverer.CurrentSize(), c.maxMTU(), c.qlogger)
+		c.mtuDiscoverer.mirrorTo(&c.connStats.MTU)
 	}
 }
 
@@ -2702,7 +2808,7 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 		ecn := c.sentPacketHandler.ECNMode(true)
 		c.logShortHeaderPacket(p, ecn, buf.Len())
 		c.registerPackedShortHeaderPacket(p, ecn, now)
-		c.sendQueue.Send(buf, 0, ecn)
+		c.sendMTUProbe(buf, ecn)
 		// There's (likely) more data to send. Loop around again.
 		c.scheduleSending()
 		return nil
@@ -2878,6 +2984,24 @@ func (c *Conn) maybeSendAckOnlyPacket(now monotime.Time) error {
 	return nil
 }
 
+func (c *Conn) sendProbeNow(now monotime.Time) error {
+	h, ok := c.sentPacketHandler.(interface{ PrepareProbeNow(monotime.Time) bool })
+	if !ok || !h.PrepareProbeNow(now) {
+		return nil
+	}
+	for i := 0; i < 2 && !c.sendQueue.WouldBlock(); i++ {
+		p, buf, err := c.packer.PackPingPacket(c.version)
+		if err != nil {
+			return err
+		}
+		ecn := c.sentPacketHandler.ECNMode(true)
+		c.logShortHeaderPacket(p, ecn, buf.Len())
+		c.registerPackedShortHeaderPacket(p, ecn, now)
+		c.sendQueue.Send(buf, 0, ecn)
+	}
+	return nil
+}
+
 func (c *Conn) sendProbePacket(sendMode ackhandler.SendMode, now monotime.Time) error {
 	var encLevel protocol.EncryptionLevel
 	//nolint:exhaustive // We only need to handle the PTO send modes here.
@@ -3045,6 +3169,7 @@ func (c *Conn) sendPackedCoalescedPacket(packet *coalescedPacket, ecn protocol.E
 			c.sentPacketHandler.SetMaxDatagramSize(protocol.MinInitialPacketSize)
 		}
 		c.mtuDiscoverer = newMTUDiscoverer(c.rttStats, initialPacketSize, c.maxMTU(), c.qlogger)
+		c.mtuDiscoverer.mirrorTo(&c.connStats.MTU)
 	}
 	return nil
 }

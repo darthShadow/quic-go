@@ -32,7 +32,8 @@ func DecodePacketNumber(length PacketNumberLen, largest PacketNumber, truncated 
 	if candidate <= expected-hwin && candidate < 1<<62-win {
 		return candidate + win
 	}
-	if candidate > expected+hwin && candidate >= win {
+	// A candidate above 2^62-1, the largest packet number, belongs to the previous window.
+	if (candidate > expected+hwin || candidate >= 1<<62) && candidate >= win {
 		return candidate - win
 	}
 	return candidate
