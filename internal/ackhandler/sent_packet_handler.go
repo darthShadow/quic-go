@@ -117,9 +117,14 @@ type sentPacketHandler struct {
 	rttStats         *utils.RTTStats
 	connStats        *utils.ConnectionStats
 
+	// lastAcked1RTTSentAt is the send time last published with
+	// connStats.SetLastAcked1RTT. Only an acknowledgment of a newer packet publishes.
+	lastAcked1RTTSentAt monotime.Time
+
 	// The number of times a PTO has been sent without receiving an ack.
-	ptoCount uint32
-	ptoMode  SendMode
+	ptoCount         uint32
+	probeNowDeadline monotime.Time
+	ptoMode          SendMode
 	// The number of PTO probe packets that should be sent.
 	// Only applies to the application-data packet number space.
 	numProbesToSend int
@@ -496,11 +501,20 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 				ackDelay = min(ack.DelayTime, h.rttStats.MaxAckDelay())
 			}
 			if h.largestAckedTime.IsZero() || !p.SendTime.Before(h.largestAckedTime) {
+				// the probe timeout that was running on the initial RTT, if this is the first sample
+				var guessedPTO time.Duration
+				if !h.rttStats.HasMeasurement() {
+					guessedPTO = h.getScaledPTO(false)
+				}
 				h.rttStats.UpdateRTT(rcvTime.Sub(p.SendTime), ackDelay)
 				if h.logger.Debug() {
 					h.logger.Debugf("\tupdated RTT: %s (σ: %s)", h.rttStats.SmoothedRTT(), h.rttStats.MeanDeviation())
 				}
 				h.largestAckedTime = p.SendTime
+				if guessedPTO > 0 {
+					// before loss detection removes the hello packets that are still unacknowledged
+					h.reducePTOBackoff(guessedPTO)
+				}
 			}
 			h.congestion.MaybeExitSlowStart()
 		}
@@ -509,13 +523,17 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 	// Detect spurious losses even if no outstanding packets were newly acknowledged.
 	var spuriousLosses []protocol.PacketNumber
 	var timeThresholdIncreased bool
+	var newestSpuriousSendTime monotime.Time
 	if encLevel == protocol.Encryption1RTT {
-		spuriousLosses, timeThresholdIncreased = h.detectSpuriousLosses(
+		spuriousLosses, timeThresholdIncreased, newestSpuriousSendTime = h.detectSpuriousLosses(
 			ack,
 			rcvTime.Add(-min(ack.DelayTime, h.rttStats.MaxAckDelay())),
 		)
 		// clean up lost packet history
 		h.lostPackets.DeleteBefore(rcvTime.Add(-3 * h.rttStats.PTO(false)))
+		// Before the early return below, where an acknowledgment of nothing but packets
+		// already declared lost ends.
+		h.recordAcked1RTT(ackedPackets, newestSpuriousSendTime, rcvTime)
 	}
 	if len(ackedPackets) > 0 {
 		// Only inform the ECN tracker about new 1-RTT ACKs if the ACK increases the largest acked.
@@ -577,6 +595,7 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 			h.qlogger.RecordEvent(qlog.PTOCountUpdated{PTOCount: 0})
 		}
 		h.ptoCount = 0
+		h.probeNowDeadline = 0
 	}
 	h.numProbesToSend = 0
 
@@ -588,7 +607,55 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 	return acked1RTTPacket, nil
 }
 
-func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, ackTime monotime.Time) (_ []protocol.PacketNumber, timeThresholdIncreased bool) {
+// reducePTOBackoff lowers a client's PTO backoff on its first RTT sample, if part of its
+// hello is still unacknowledged. guessedPTO is the probe timeout that ran before the sample.
+// The backoff was counted on the initial RTT, and on top of a long measured RTT it can put
+// the next probe past the handshake timeout. The count goes down only as far as its timeout
+// stays no shorter than guessedPTO. If the current count's timeout is already shorter than
+// that, the count stays, and the probe comes after the shorter timeout.
+//
+// This departs from RFC 9002, section 6.2.1, which keeps the whole backoff on an Initial
+// acknowledgment to spare a server that is slow to answer.
+func (h *sentPacketHandler) reducePTOBackoff(guessedPTO time.Duration) {
+	// A server, and a client that knows its address is validated, reset the count anyway.
+	if h.peerCompletedAddressValidation {
+		return
+	}
+	if _, p := h.hist.FirstOutstanding(protocol.PacketNumberSpaceInitial); p == nil {
+		return
+	}
+	count := h.ptoCount
+	for h.ptoCount > 0 {
+		h.ptoCount--
+		if h.getScaledPTO(false) < guessedPTO {
+			h.ptoCount++
+			break
+		}
+	}
+	if h.qlogger != nil && h.ptoCount != count {
+		h.qlogger.RecordEvent(qlog.PTOCountUpdated{PTOCount: h.ptoCount})
+	}
+}
+
+// recordAcked1RTT publishes the newest send time among the packets an ACK frame
+// acknowledges, with the time the frame arrived, unless an earlier frame already
+// acknowledged a packet at least as new. acked holds the packets that were still
+// tracked. newestSpurious is the newest send time among the packets that had been
+// declared lost. Path probes and packets that don't elicit an ACK don't count.
+func (h *sentPacketHandler) recordAcked1RTT(acked []packetWithPacketNumber, newestSpurious, rcvTime monotime.Time) {
+	newest := newestSpurious
+	for _, p := range acked {
+		if p.EncryptionLevel == protocol.Encryption1RTT && !p.isPathProbePacket && p.IsAckEliciting() {
+			newest = max(newest, p.SendTime)
+		}
+	}
+	if newest.After(h.lastAcked1RTTSentAt) {
+		h.lastAcked1RTTSentAt = newest
+		h.connStats.SetLastAcked1RTT(newest, rcvTime)
+	}
+}
+
+func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, ackTime monotime.Time) (_ []protocol.PacketNumber, timeThresholdIncreased bool, newestSendTime monotime.Time) {
 	var maxPacketReordering protocol.PacketNumber
 	var maxTimeReordering time.Duration
 	var packetThresholdChanged bool
@@ -624,6 +691,7 @@ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, ackTime mon
 				})
 			}
 			spuriousLosses = append(spuriousLosses, pn)
+			newestSendTime = max(newestSendTime, sendTime)
 		}
 	}
 	for _, pn := range spuriousLosses {
@@ -643,7 +711,7 @@ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, ackTime mon
 	if packetThresholdChanged || timeThresholdIncreased {
 		h.qlogRecoveryParametersSet(false)
 	}
-	return spuriousLosses, timeThresholdIncreased
+	return spuriousLosses, timeThresholdIncreased, newestSendTime
 }
 
 // Packets are returned in ascending packet number order.
@@ -844,8 +912,11 @@ func (h *sentPacketHandler) setLossDetectionTimer(now monotime.Time) {
 }
 
 func (h *sentPacketHandler) lossDetectionTime(now monotime.Time) alarmTimer {
-	// cancel the alarm if no packets are outstanding
-	if h.peerCompletedAddressValidation && !h.hist.HasOutstandingPackets() && !h.hist.HasOutstandingPathProbes() {
+	lossTime, encLevel := h.getLossTimeAndSpace()
+	// Cancel the alarm if no packets are outstanding.
+	// MTU probes and ACK-only packets aren't outstanding, but can have a loss time.
+	if lossTime.IsZero() && h.peerCompletedAddressValidation &&
+		!h.hist.HasOutstandingPackets() && !h.hist.HasOutstandingPathProbes() {
 		return alarmTimer{}
 	}
 
@@ -862,7 +933,6 @@ func (h *sentPacketHandler) lossDetectionTime(now monotime.Time) alarmTimer {
 	}
 
 	// early retransmit timer or time loss detection
-	lossTime, encLevel := h.getLossTimeAndSpace()
 	if !lossTime.IsZero() && (pathProbeLossTime.IsZero() || lossTime.Before(pathProbeLossTime)) {
 		return alarmTimer{
 			Time:            lossTime,
@@ -871,7 +941,11 @@ func (h *sentPacketHandler) lossDetectionTime(now monotime.Time) alarmTimer {
 		}
 	}
 	ptoTime, encLevel := h.getPTOTimeAndSpace(now)
-	if !ptoTime.IsZero() && (pathProbeLossTime.IsZero() || ptoTime.Before(pathProbeLossTime)) {
+	if !h.probeNowDeadline.IsZero() && h.probeNowDeadline.Before(ptoTime) {
+		ptoTime = h.probeNowDeadline
+	}
+	// The PTO timer is not armed while a loss time is set (RFC 9002, Appendix A.8).
+	if lossTime.IsZero() && !ptoTime.IsZero() && (pathProbeLossTime.IsZero() || ptoTime.Before(pathProbeLossTime)) {
 		return alarmTimer{
 			Time:            ptoTime,
 			TimerType:       qlog.TimerTypePTO,
@@ -1037,6 +1111,9 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 }
 
 func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
+	// A deadline set by PrepareProbeNow also survives a timeout that comes before it.
+	probeNow := h.probeNowDeadline
+	h.probeNowDeadline = 0
 	defer h.setLossDetectionTimer(now)
 
 	if h.handshakeConfirmed {
@@ -1045,6 +1122,11 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 
 	earliestLossTime, encLevel := h.getLossTimeAndSpace()
 	if !earliestLossTime.IsZero() {
+		// the path probe timer can expire before the loss time
+		if earliestLossTime.After(now) {
+			h.probeNowDeadline = probeNow
+			return nil
+		}
 		if h.logger.Debug() {
 			h.logger.Debugf("Loss detection alarm fired in loss timer mode. Loss time: %s", earliestLossTime)
 		}
@@ -1083,6 +1165,10 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 	if ptoTime.IsZero() {
 		return nil
 	}
+	if ptoTime.After(now) && (probeNow.IsZero() || probeNow.After(now)) {
+		h.probeNowDeadline = probeNow
+		return nil
+	}
 	ps := h.getPacketNumberSpace(encLevel.PacketNumberSpace())
 	if ps.numOutstanding == 0 && (encLevel != protocol.Encryption1RTT || !h.hist.HasOutstandingPathProbes()) && !h.peerCompletedAddressValidation {
 		return nil
@@ -1115,6 +1201,30 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 		return fmt.Errorf("PTO timer in unexpected encryption level: %s", encLevel)
 	}
 	return nil
+}
+
+// PTOCount reports consecutive PTOs; newly acknowledged progress resets it.
+func (h *sentPacketHandler) PTOCount() uint32 { return h.ptoCount }
+
+// PrepareProbeNow permits PING-only probes after a confirmed handshake while
+// backed off with outstanding 1-RTT data and no timeout probes pending. It keeps
+// the current timeout and packet history intact; it does not queue any frames.
+func (h *sentPacketHandler) PrepareProbeNow(now monotime.Time) bool {
+	if !h.handshakeConfirmed || h.ptoCount == 0 || h.numProbesToSend > 0 {
+		return false
+	}
+	for _, p := range h.hist.Packets() {
+		if p.EncryptionLevel != protocol.Encryption1RTT || !p.Outstanding() {
+			continue
+		}
+		// not the alarm, which can be that of a path probe or of loss detection
+		deadline, _ := h.getPTOTimeAndSpace(now)
+		if h.probeNowDeadline.IsZero() || deadline.Before(h.probeNowDeadline) {
+			h.probeNowDeadline = deadline
+		}
+		return true
+	}
+	return false
 }
 
 func (h *sentPacketHandler) GetLossDetectionTimeout() monotime.Time {
@@ -1297,6 +1407,10 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	h.timeThresholdEighths = defaultTimeThresholdEighths
 	h.minPNToRelaxReordering = protocol.InvalidPacketNumber
 	h.lostPackets.Reset()
+	// The acknowledged pair belongs to the old path.
+	h.lastAcked1RTTSentAt = 0
+	h.connStats.ClearLastAcked1RTT()
+	h.appDataPackets.lossTime = 0
 	for pn, p := range h.hist.Packets() {
 		if p.EncryptionLevel.PacketNumberSpace() != protocol.PacketNumberSpaceAppData {
 			continue
@@ -1309,9 +1423,12 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 			}
 		}
 	}
-	for pn := range h.hist.PathProbes() {
+	// RemovePathProbe cannot be called while iterating.
+	for h.hist.HasOutstandingPathProbes() {
+		pn, _ := h.hist.FirstOutstandingPathProbe()
 		h.hist.RemovePathProbe(pn)
 	}
+	h.probeNowDeadline = 0
 	h.congestion = congestion.NewSender(congestion.DefaultClock{}, h.rttStats, initialMaxDatagramSize, h.qlogger, h.congestionConfig, h.currentBytesInFlight)
 	h.publishCongestionStats()
 	if h.ecnTracker != nil {

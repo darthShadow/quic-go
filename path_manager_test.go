@@ -468,3 +468,34 @@ func TestAddrsEqual(t *testing.T) {
 		})
 	}
 }
+
+// keyAddr is a value address like a node key: comparable, and its String must not be needed to compare it.
+type keyAddr struct{ key [32]byte }
+
+func (keyAddr) Network() string { return "key" }
+func (keyAddr) String() string  { panic("addrsEqual formatted a comparable value address") }
+
+// sliceAddr is not comparable: == on two of them panics.
+type sliceAddr struct{ key []byte }
+
+func (sliceAddr) Network() string  { return "slice" }
+func (a sliceAddr) String() string { return string(a.key) }
+
+func TestAddrsEqualValueAddresses(t *testing.T) {
+	k1 := keyAddr{key: [32]byte{1}}
+	k1Copy := keyAddr{key: [32]byte{1}}
+	k2 := keyAddr{key: [32]byte{2}}
+
+	require.True(t, addrsEqual(k1, k1Copy))
+	require.False(t, addrsEqual(k1, k2))
+
+	// a non-comparable type keeps the string path and does not panic
+	require.True(t, addrsEqual(sliceAddr{key: []byte("a")}, sliceAddr{key: []byte("a")}))
+	require.False(t, addrsEqual(sliceAddr{key: []byte("a")}, sliceAddr{key: []byte("b")}))
+
+	// pointers to the same string compare by string, as before; their identity is not their address
+	require.True(t, addrsEqual(&mockAddr{str: "x"}, &mockAddr{str: "x"}))
+
+	// different types with the same string keep the string path
+	require.True(t, addrsEqual(&mockAddr{str: "1.2.3.4:5"}, sliceAddr{key: []byte("1.2.3.4:5")}))
+}

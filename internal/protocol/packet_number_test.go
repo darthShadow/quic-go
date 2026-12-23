@@ -26,6 +26,9 @@ func TestDecodePacketNumber(t *testing.T) {
 	require.Equal(t, PacketNumber(512), DecodePacketNumber(PacketNumberLen1, 256+127, 0))
 	require.Equal(t, PacketNumber(0xffff), DecodePacketNumber(PacketNumberLen2, 0xffff, 0xffff))
 	require.Equal(t, PacketNumber(0xffff), DecodePacketNumber(PacketNumberLen2, 0xffff+1, 0xffff))
+	// no packet number is larger than 2^62-1
+	require.Equal(t, PacketNumber(1<<62-1), DecodePacketNumber(PacketNumberLen1, 1<<62-2, 0xff))
+	require.Equal(t, PacketNumber(1<<62-256), DecodePacketNumber(PacketNumberLen1, 1<<62-1, 0))
 
 	// example from https://www.rfc-editor.org/rfc/rfc9000.html#section-a.3
 	require.Equal(t, PacketNumber(0xa82f9b32), DecodePacketNumber(PacketNumberLen2, 0xa82f30ea, 0x9b32))

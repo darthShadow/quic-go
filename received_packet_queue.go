@@ -7,6 +7,10 @@ import (
 	"github.com/quic-go/quic-go/internal/utils/ringbuffer"
 )
 
+// receiveQueueLowWater is the length of the main queue at which a blocked Push resumes (Config.BlockReceiveQueue).
+// It is four rounds of handlePackets (maxPacketsToProcess packets each), so a Push does not wake once per popped packet.
+const receiveQueueLowWater = protocol.MaxConnUnprocessedPackets / 2
+
 // A sidePacket is a packet received on a Transport other than the one of the active path.
 type sidePacket struct {
 	receivedPacket
@@ -23,6 +27,12 @@ type receivedPacketQueue struct {
 	active *pathReceiver
 	main   ringbuffer.RingBuffer[receivedPacket]
 	side   ringbuffer.RingBuffer[sidePacket] // only allocated once a packet is received on a different Transport
+
+	// The fields below are only used after Block.
+	wake    chan<- struct{} // wakes the run loop; not nil if a Push of a packet for the active path waits for room in a full main queue
+	room    sync.Cond       // waited on by Push, with mx as its lock
+	stalled bool            // a Push found the main queue full and waits until it is down to receiveQueueLowWater
+	closed  bool            // Clear ran: the run loop has exited and nothing pops packets any more
 }
 
 // Init initializes the queue.
@@ -32,11 +42,51 @@ func (q *receivedPacketQueue) Init(active *pathReceiver) {
 	q.active = active
 }
 
+// Block makes Push wait for room when the main queue is full, instead of refusing the packet.
+// wake is signaled before the wait, so that the run loop is sure to drain the queue.
+// Call it once, before the queue is used.
+func (q *receivedPacketQueue) Block(wake chan<- struct{}) {
+	q.wake = wake
+	q.room.L = &q.mx
+}
+
+// Cleared says whether a queue that was set to Block was cleared. Its Push then refuses every packet,
+// because the connection has closed: the refusal is not an overload drop.
+func (q *receivedPacketQueue) Cleared() bool {
+	q.mx.Lock()
+	defer q.mx.Unlock()
+
+	return q.wake != nil && q.closed
+}
+
 // Push queues a packet received by the pathReceiver source.
-// It returns false if the packet was dropped because too many packets are queued.
+// It returns false if the packet was refused, and the caller then owns its buffer: too many packets are queued, or,
+// for a queue that was set to Block, the queue was cleared (see Cleared).
+// A queue that was set to Block waits for a packet received on the active path while the main queue is full, until
+// there is room again: the run loop has drained the queue to receiveQueueLowWater and no other Push filled it up
+// before this one took the lock again. The wait also ends if the path is no longer active, and the packet then goes
+// to the side queue, which never waits and refuses a packet when it is full (a SwapActive of a full main queue
+// fills it), or if the queue is cleared. Such a queue refuses every Push after Clear.
 func (q *receivedPacketQueue) Push(p receivedPacket, source *pathReceiver) bool {
 	q.mx.Lock()
 	defer q.mx.Unlock()
+
+	if q.wake != nil {
+		// Check for room again after every wake-up: with several listen loops feeding one connection, another Push can
+		// refill the queue between the Pop that woke this Push and this Push taking the lock again.
+		for !q.closed && source == q.active && q.main.Len() >= protocol.MaxConnUnprocessedPackets {
+			q.stalled = true
+			select {
+			case q.wake <- struct{}{}:
+			default:
+			}
+			q.room.Wait()
+		}
+		if q.closed {
+			return false
+		}
+		// If the path is no longer active, the packet goes to the side queue below.
+	}
 
 	if source == q.active {
 		if q.main.Len() >= protocol.MaxConnUnprocessedPackets {
@@ -73,7 +123,12 @@ func (q *receivedPacketQueue) Pop() (_ receivedPacket, path pathID, ok bool) {
 		return p.receivedPacket, p.source.id, true
 	}
 	if !q.main.Empty() {
-		return q.main.PopFront(), activePathID, true
+		p := q.main.PopFront()
+		if q.stalled && q.main.Len() <= receiveQueueLowWater {
+			q.stalled = false
+			q.room.Broadcast()
+		}
+		return p, activePathID, true
 	}
 	return receivedPacket{}, activePathID, false
 }
@@ -99,10 +154,13 @@ func (q *receivedPacketQueue) SwapActive(active *pathReceiver) (prev *pathReceiv
 		q.side.PushBack(sidePacket{receivedPacket: q.main.PopFront(), source: prev})
 	}
 	q.active = active
+	// A Push that waits for room received its packet on the old path: it moves on to the side queue.
+	q.stalled = false
+	q.room.Broadcast()
 	return prev
 }
 
-// Clear drops all queued packets.
+// Clear drops all queued packets, and wakes every Push that waits for room.
 func (q *receivedPacketQueue) Clear() {
 	q.mx.Lock()
 	defer q.mx.Unlock()
@@ -117,4 +175,6 @@ func (q *receivedPacketQueue) Clear() {
 		p.buffer.Decrement()
 		p.buffer.MaybeRelease()
 	}
+	q.closed = true
+	q.room.Broadcast()
 }
